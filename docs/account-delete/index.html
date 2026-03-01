@@ -1,0 +1,307 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Pace Account Deletion</title>
+    <style>
+      :root {
+        color-scheme: light;
+        --bg: #f7f8fc;
+        --surface: #ffffff;
+        --border: #d8dce8;
+        --text: #0f172a;
+        --muted: #475569;
+        --accent: #2563eb;
+        --danger: #b91c1c;
+        --danger-soft: #fee2e2;
+      }
+
+      * {
+        box-sizing: border-box;
+      }
+
+      body {
+        margin: 0;
+        min-height: 100vh;
+        font-family: 'Segoe UI', sans-serif;
+        background: radial-gradient(circle at top, #eef4ff 0%, var(--bg) 40%, var(--bg) 100%);
+        color: var(--text);
+        display: flex;
+        align-items: center;
+        justify-content: center;
+        padding: 24px;
+      }
+
+      .card {
+        width: 100%;
+        max-width: 520px;
+        background: var(--surface);
+        border: 1px solid var(--border);
+        border-radius: 16px;
+        padding: 20px;
+        box-shadow: 0 12px 24px rgba(15, 23, 42, 0.08);
+      }
+
+      h1 {
+        margin: 0 0 8px;
+        font-size: 24px;
+      }
+
+      p {
+        margin: 0 0 14px;
+        color: var(--muted);
+        line-height: 1.45;
+      }
+
+      .section {
+        border-top: 1px solid var(--border);
+        padding-top: 14px;
+        margin-top: 14px;
+      }
+
+      label {
+        display: block;
+        font-size: 13px;
+        font-weight: 600;
+        margin-bottom: 6px;
+      }
+
+      input[type='email'],
+      input[type='text'] {
+        width: 100%;
+        border: 1px solid var(--border);
+        border-radius: 10px;
+        padding: 10px 12px;
+        font-size: 14px;
+        margin-bottom: 10px;
+      }
+
+      button {
+        border: 0;
+        border-radius: 10px;
+        padding: 10px 14px;
+        font-size: 14px;
+        font-weight: 600;
+        cursor: pointer;
+        background: var(--accent);
+        color: #fff;
+      }
+
+      button[disabled] {
+        opacity: 0.5;
+        cursor: default;
+      }
+
+      .danger {
+        background: var(--danger);
+      }
+
+      .muted {
+        background: #334155;
+      }
+
+      .status {
+        margin-top: 8px;
+        font-size: 13px;
+        color: var(--muted);
+      }
+
+      .warn {
+        background: var(--danger-soft);
+        border: 1px solid #fecaca;
+        border-radius: 10px;
+        padding: 10px 12px;
+        font-size: 13px;
+        color: #7f1d1d;
+        margin: 12px 0;
+      }
+
+      .row {
+        display: flex;
+        gap: 8px;
+        flex-wrap: wrap;
+      }
+
+      .checkbox {
+        display: flex;
+        align-items: flex-start;
+        gap: 8px;
+        font-size: 13px;
+        color: var(--muted);
+        margin: 10px 0;
+      }
+    </style>
+  </head>
+  <body>
+    <main class="card">
+      <h1>Delete your Pace account</h1>
+      <p>
+        This page lets you permanently delete your account and associated cloud data. You will receive a one-time
+        email code to verify ownership.
+      </p>
+
+      <div class="section">
+        <label for="email">Account email</label>
+        <input id="email" type="email" autocomplete="email" placeholder="you@example.com" />
+        <div class="row">
+          <button id="send-code-btn">Send verification code</button>
+        </div>
+        <div id="send-status" class="status"></div>
+      </div>
+
+      <div class="section">
+        <label for="otp-code">Verification code</label>
+        <input id="otp-code" type="text" inputmode="numeric" autocomplete="one-time-code" placeholder="123456" />
+        <div class="row">
+          <button id="verify-btn" class="muted">Verify code</button>
+        </div>
+        <div id="verify-status" class="status"></div>
+      </div>
+
+      <div class="section">
+        <div class="warn">
+          This action is irreversible. Your account login and cloud data will be permanently removed.
+        </div>
+        <label class="checkbox">
+          <input id="confirm-checkbox" type="checkbox" />
+          <span>I understand this permanently deletes my account and cannot be undone.</span>
+        </label>
+        <div class="row">
+          <button id="delete-btn" class="danger">Delete account permanently</button>
+        </div>
+        <div id="delete-status" class="status"></div>
+      </div>
+    </main>
+
+    <script type="module">
+      import { createClient } from 'https://esm.sh/@supabase/supabase-js@2.57.4';
+
+      // Replace placeholders before publishing.
+      const SUPABASE_URL = 'https://fbdnvibsogshuyzpdhuy.supabase.co';
+      const SUPABASE_ANON_KEY = 'eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZSIsInJlZiI6ImZiZG52aWJzb2dzaHV5enBkaHV5Iiwicm9sZSI6ImFub24iLCJpYXQiOjE3NzE2ODk5OTYsImV4cCI6MjA4NzI2NTk5Nn0.0EqnQd7EBImrJhY0SrDeBucI1gElmm4dakx-9fkfnUQ';
+      const ACCOUNT_DELETE_FUNCTION = 'account-delete';
+
+      const emailInput = document.getElementById('email');
+      const codeInput = document.getElementById('otp-code');
+      const confirmCheckbox = document.getElementById('confirm-checkbox');
+      const sendCodeBtn = document.getElementById('send-code-btn');
+      const verifyBtn = document.getElementById('verify-btn');
+      const deleteBtn = document.getElementById('delete-btn');
+      const sendStatus = document.getElementById('send-status');
+      const verifyStatus = document.getElementById('verify-status');
+      const deleteStatus = document.getElementById('delete-status');
+
+      function setStatus(node, value) {
+        node.textContent = value || '';
+      }
+
+      function setBusy(button, isBusy, busyLabel, defaultLabel) {
+        button.disabled = isBusy;
+        button.textContent = isBusy ? busyLabel : defaultLabel;
+      }
+
+      if (SUPABASE_URL.includes('YOUR_PROJECT') || SUPABASE_ANON_KEY.includes('YOUR_SUPABASE_ANON_KEY')) {
+        setStatus(
+          sendStatus,
+          'Setup required: replace SUPABASE_URL and SUPABASE_ANON_KEY constants in this page before using it.'
+        );
+        sendCodeBtn.disabled = true;
+        verifyBtn.disabled = true;
+        deleteBtn.disabled = true;
+      }
+
+      const supabase = createClient(SUPABASE_URL, SUPABASE_ANON_KEY, {
+        auth: {
+          autoRefreshToken: false,
+          persistSession: true,
+          detectSessionInUrl: true,
+        },
+      });
+
+      sendCodeBtn.addEventListener('click', async () => {
+        const email = emailInput.value.trim();
+        if (!email) {
+          setStatus(sendStatus, 'Enter your account email first.');
+          return;
+        }
+
+        setBusy(sendCodeBtn, true, 'Sending...', 'Send verification code');
+        setStatus(sendStatus, '');
+        try {
+          const { error } = await supabase.auth.signInWithOtp({
+            email,
+            options: {
+              shouldCreateUser: false,
+              emailRedirectTo: window.location.href.split('?')[0],
+            },
+          });
+          if (error) {
+            setStatus(sendStatus, error.message);
+            return;
+          }
+          setStatus(sendStatus, 'Verification code sent. Check your inbox.');
+        } finally {
+          setBusy(sendCodeBtn, false, 'Sending...', 'Send verification code');
+        }
+      });
+
+      verifyBtn.addEventListener('click', async () => {
+        const email = emailInput.value.trim();
+        const code = codeInput.value.trim();
+        if (!email || !code) {
+          setStatus(verifyStatus, 'Enter both email and verification code.');
+          return;
+        }
+
+        setBusy(verifyBtn, true, 'Verifying...', 'Verify code');
+        setStatus(verifyStatus, '');
+        try {
+          const { error } = await supabase.auth.verifyOtp({
+            email,
+            token: code,
+            type: 'email',
+          });
+          if (error) {
+            setStatus(verifyStatus, error.message);
+            return;
+          }
+          setStatus(verifyStatus, 'Verified. You can now delete your account.');
+        } finally {
+          setBusy(verifyBtn, false, 'Verifying...', 'Verify code');
+        }
+      });
+
+      deleteBtn.addEventListener('click', async () => {
+        if (!confirmCheckbox.checked) {
+          setStatus(deleteStatus, 'Confirm the checkbox before deleting.');
+          return;
+        }
+
+        setBusy(deleteBtn, true, 'Deleting...', 'Delete account permanently');
+        setStatus(deleteStatus, '');
+        try {
+          const { data, error } = await supabase.functions.invoke(ACCOUNT_DELETE_FUNCTION, {
+            method: 'POST',
+          });
+          if (error) {
+            setStatus(deleteStatus, error.message);
+            return;
+          }
+          if (!data?.ok) {
+            setStatus(deleteStatus, 'Delete request did not complete. Try again.');
+            return;
+          }
+
+          await supabase.auth.signOut();
+          setStatus(deleteStatus, 'Your account was permanently deleted.');
+          deleteBtn.disabled = true;
+          verifyBtn.disabled = true;
+          sendCodeBtn.disabled = true;
+        } finally {
+          setBusy(deleteBtn, false, 'Deleting...', 'Delete account permanently');
+        }
+      });
+    </script>
+  </body>
+</html>

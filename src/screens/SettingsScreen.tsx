@@ -1,20 +1,59 @@
-import React, { useEffect, useRef, useState } from 'react';
-import { Alert, Animated, Easing, Pressable, ScrollView, StyleSheet, Text, TextInput, View } from 'react-native';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
+import { Alert, Pressable, ScrollView, StyleSheet, Switch, Text, TextInput, View, useWindowDimensions } from 'react-native';
+import { useNavigation } from '@react-navigation/native';
+import type { NativeStackNavigationProp } from '@react-navigation/native-stack';
+import type { Session } from '@supabase/supabase-js';
+import { ChevronDownIcon, ChevronLeftIcon, ChevronUpIcon } from 'react-native-heroicons/outline';
 import { SafeAreaView } from 'react-native-safe-area-context';
-import * as DocumentPicker from 'expo-document-picker';
 
+import { useBilling } from '../billing';
+import { DeleteConfirmationModal } from '../components/DeleteConfirmationModal';
+import { FieldEditorModal, type TaskEditorDraft } from '../components/FieldEditorModal';
+import type { RootStackParamList } from '../navigation/types';
+import { trackEvent } from '../services/analytics';
+import { getFreeLimitErrorMessage } from '../services/freeLimits';
+import { getPaywallCopy } from '../services/monetization';
+import { requestNotificationPermissions, scheduleOneTimeTaskTestNotification } from '../services/notifications';
+import {
+  deleteMyAccount,
+  getSupabaseSession,
+  isSupabaseConfigured,
+  onSupabaseAuthStateChange,
+  signOutSupabase,
+  updateAccountPassword,
+} from '../services/supabase';
 import { useAppStore } from '../store/AppStore';
-import { colors, fontWeightFamily, radii, spacing } from '../theme/theme';
+import { fontWeightFamily, radii, spacing, type ThemeColors, useAppTheme } from '../theme/theme';
+import { TutorialAnchor } from '../tutorial/postOnboarding/TutorialAnchor';
+import { usePostOnboardingTutorial } from '../tutorial/postOnboarding/usePostOnboardingTutorial';
 import {
-  persistCustomNotificationSound,
-  playNotificationSoundFromUri,
-  removePersistedNotificationSound,
-} from '../services/notificationSound';
-import {
-  cancelAllScheduledReminders,
-  MAX_REMINDERS,
-  REMINDER_INTERVAL_MINUTES,
-} from '../services/notifications';
+  DEFAULT_DAILY_CHECKIN_REMINDER_COUNT,
+  DEFAULT_DAILY_CHECKIN_REMINDER_INTERVAL_MINUTES,
+  MAX_DAILY_CHECKIN_REMINDER_COUNT,
+  MAX_DAILY_CHECKIN_REMINDER_INTERVAL_MINUTES,
+  DEFAULT_TASK_REMINDER_COUNT,
+  DEFAULT_TASK_REMINDER_INTERVAL_MINUTES,
+  HISTORY_CALENDAR_SECTION_ID,
+  TODAY_DAILY_TASKS_SECTION_ID,
+  TODAY_ONE_TIME_TASKS_SECTION_ID,
+  type CheckinTime,
+  type DailyTask,
+  type HistoryScreenSectionId,
+  type OneTimeTask,
+  type ProFeatureKey,
+  type TodayScreenSectionId,
+} from '../types/models';
+import { toDateISO } from '../utils/date';
+
+type SettingsModalState =
+  | { mode: 'create-daily' }
+  | { mode: 'edit-daily'; taskId: string }
+  | null;
+
+type SettingsScreenProps = {
+  onRestartOnboardingForTesting?: () => Promise<void>;
+  onRestartTutorialForTesting?: () => Promise<void>;
+};
 
 type TimeDraft = {
   hour: string;
@@ -29,62 +68,152 @@ function sanitizeNumber(value: string, max: number): number {
   return Math.min(max, Math.max(0, parsed));
 }
 
-export function SettingsScreen() {
+function formatWeekdayLabel(days: number[]): string {
+  const labels = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'];
+  if (days.length === 7) {
+    return 'Every day';
+  }
+  return days
+    .slice()
+    .sort((a, b) => a - b)
+    .map((day) => labels[day] ?? '?')
+    .join(', ');
+}
+
+function formatTaskMeta(task: { important: boolean; dueTime?: { hour: number; minute: number } }): string {
+  const parts: string[] = [];
+  if (task.important) {
+    parts.push('Important');
+  }
+  if (task.dueTime) {
+    const date = new Date();
+    date.setHours(task.dueTime.hour, task.dueTime.minute, 0, 0);
+    parts.push(
+      `Due ${new Intl.DateTimeFormat('en-US', {
+        hour: 'numeric',
+        minute: '2-digit',
+      }).format(date)}`
+    );
+  }
+  return parts.length > 0 ? parts.join(' - ') : 'No due time';
+}
+
+function compareOneTimeTasksBySchedule(left: OneTimeTask, right: OneTimeTask): number {
+  if (left.dateISO !== right.dateISO) {
+    return left.dateISO > right.dateISO ? 1 : -1;
+  }
+
+  const leftMinutes = left.dueTime ? left.dueTime.hour * 60 + left.dueTime.minute : Number.MAX_SAFE_INTEGER;
+  const rightMinutes = right.dueTime ? right.dueTime.hour * 60 + right.dueTime.minute : Number.MAX_SAFE_INTEGER;
+  if (leftMinutes !== rightMinutes) {
+    return leftMinutes - rightMinutes;
+  }
+
+  return left.createdAtISO > right.createdAtISO ? 1 : -1;
+}
+
+function getErrorMessage(error: unknown): string {
+  if (error instanceof Error && error.message.trim().length > 0) {
+    return error.message.replace(/supabase/gi, 'account');
+  }
+  if (typeof error === 'object' && error && 'message' in error) {
+    const maybeMessage = (error as { message?: unknown }).message;
+    if (typeof maybeMessage === 'string' && maybeMessage.trim().length > 0) {
+      return maybeMessage.replace(/supabase/gi, 'account');
+    }
+  }
+  return 'Unexpected error. Please try again.';
+}
+
+const TODAY_SECTION_LABELS: Record<TodayScreenSectionId, string> = {
+  'daily-tasks': 'Daily tasks',
+  'daily-reflection': 'Daily reflection',
+  'one-time-tasks': 'One-time tasks',
+  'tasks-coming-up': 'Tasks coming up',
+};
+
+const HISTORY_SECTION_LABELS: Record<HistoryScreenSectionId, string> = {
+  'history-calendar': 'History calendar',
+  'history-highlights': 'Highlights',
+  'history-important-completions': 'Important completions',
+};
+const SETTINGS_AUTOSCROLL_TUTORIAL_STEP_IDS = new Set([
+  'daily_reminders_settings_intro',
+  'finish',
+]);
+
+function moveSection<T>(sections: T[], fromIndex: number, direction: -1 | 1): T[] {
+  const targetIndex = fromIndex + direction;
+  if (fromIndex < 0 || targetIndex < 0 || fromIndex >= sections.length || targetIndex >= sections.length) {
+    return sections;
+  }
+
+  const next = [...sections];
+  const [moved] = next.splice(fromIndex, 1);
+  next.splice(targetIndex, 0, moved);
+  return next;
+}
+
+export function SettingsScreen({ onRestartOnboardingForTesting, onRestartTutorialForTesting }: SettingsScreenProps) {
+  const { colors, themeMode, themePreference, setThemePreference } = useAppTheme();
+  const styles = React.useMemo(() => createStyles(colors), [colors]);
+  const { height: windowHeight } = useWindowDimensions();
+  const navigation = useNavigation<NativeStackNavigationProp<RootStackParamList>>();
+  const tutorial = usePostOnboardingTutorial();
+  const { mode: billingMode, snapshot: entitlementSnapshot } = useBilling();
   const {
     state,
-    setWorkTasks,
+    addDailyTask,
+    canShowFullScreenPaywall,
+    canShowInlinePaywall,
+    canUseFeature,
+    updateDailyTask,
+    queuePaywallPrompt,
     setCheckinTimes,
-    setNotificationSound,
-    resetAllData,
+    setDailyCheckinReminderSettings,
+    setCloudSyncEnabled,
+    setNotificationsEnabled,
+    setTodayScreenSections,
+    setHistoryScreenSections,
   } = useAppStore();
 
   const fontFamily = state.settings.typographyFontFamily;
-  const customSoundUri =
-    state.settings.notificationSoundMode === 'custom' ? state.settings.customNotificationSoundUri : undefined;
-  const customSoundName =
-    state.settings.notificationSoundMode === 'custom' ? state.settings.customNotificationSoundName : undefined;
+  const followsSystemTheme = themePreference === 'system';
+  const supabaseConfigured = isSupabaseConfigured();
+  const todayISO = toDateISO(new Date());
+  const isFreeTier = state.monetization.planTier === 'free';
+  const isSmartRemindersLocked = isFreeTier;
+  const forceReminderEditorForTutorial =
+    tutorial.tutorialState.status === 'in-progress' &&
+    (tutorial.tutorialState.currentStepId === 'daily_reminders_settings_intro' ||
+      tutorial.tutorialState.currentStepId === 'daily_reminders_count' ||
+      tutorial.tutorialState.currentStepId === 'daily_reminders_interval' ||
+      tutorial.tutorialState.currentStepId === 'daily_reminders_save');
+  const showSmartReminderLockCard = isSmartRemindersLocked && !forceReminderEditorForTutorial;
 
+  const [modalState, setModalState] = useState<SettingsModalState>(null);
   const [timeDrafts, setTimeDrafts] = useState<TimeDraft[]>([]);
-  const [taskDrafts, setTaskDrafts] = useState<string[]>([]);
-  const [isTimesSavedFeedback, setIsTimesSavedFeedback] = useState(false);
-  const [isTasksSavedFeedback, setIsTasksSavedFeedback] = useState(false);
-  const timesSaveAnimation = useRef(new Animated.Value(0)).current;
-  const timesSaveFeedbackToken = useRef(0);
-  const tasksSaveAnimation = useRef(new Animated.Value(0)).current;
-  const tasksSaveFeedbackToken = useRef(0);
-
-  const saveTimesLabelOpacity = timesSaveAnimation.interpolate({
-    inputRange: [0, 1],
-    outputRange: [1, 0],
-  });
-  const saveTimesLabelTranslateY = timesSaveAnimation.interpolate({
-    inputRange: [0, 1],
-    outputRange: [0, -10],
-  });
-  const timesSavedLabelOpacity = timesSaveAnimation.interpolate({
-    inputRange: [0, 1],
-    outputRange: [0, 1],
-  });
-  const timesSavedLabelTranslateY = timesSaveAnimation.interpolate({
-    inputRange: [0, 1],
-    outputRange: [10, 0],
-  });
-  const saveTasksLabelOpacity = tasksSaveAnimation.interpolate({
-    inputRange: [0, 1],
-    outputRange: [1, 0],
-  });
-  const saveTasksLabelTranslateY = tasksSaveAnimation.interpolate({
-    inputRange: [0, 1],
-    outputRange: [0, -10],
-  });
-  const tasksSavedLabelOpacity = tasksSaveAnimation.interpolate({
-    inputRange: [0, 1],
-    outputRange: [0, 1],
-  });
-  const tasksSavedLabelTranslateY = tasksSaveAnimation.interpolate({
-    inputRange: [0, 1],
-    outputRange: [10, 0],
-  });
+  const [dailyReminderCountDraft, setDailyReminderCountDraft] = useState(
+    `${DEFAULT_DAILY_CHECKIN_REMINDER_COUNT}`
+  );
+  const [dailyReminderIntervalDraft, setDailyReminderIntervalDraft] = useState(
+    `${DEFAULT_DAILY_CHECKIN_REMINDER_INTERVAL_MINUTES}`
+  );
+  const [checkinTimesError, setCheckinTimesError] = useState<string | null>(null);
+  const [pendingReminderDeleteIndex, setPendingReminderDeleteIndex] = useState<number | null>(null);
+  const [authSession, setAuthSession] = useState<Session | null>(null);
+  const [authBusy, setAuthBusy] = useState(false);
+  const [isPasswordEditorOpen, setIsPasswordEditorOpen] = useState(false);
+  const [nextPassword, setNextPassword] = useState('');
+  const [confirmPassword, setConfirmPassword] = useState('');
+  const [passwordBusy, setPasswordBusy] = useState(false);
+  const [notificationPermissionBusy, setNotificationPermissionBusy] = useState(false);
+  const [onboardingResetBusy, setOnboardingResetBusy] = useState(false);
+  const [tutorialResetBusy, setTutorialResetBusy] = useState(false);
+  const [isCustomizationExpanded, setIsCustomizationExpanded] = useState(false);
+  const mainScrollRef = useRef<ScrollView>(null);
+  const scrollOffsetRef = useRef(0);
+  const lastTutorialAutoScrollRef = useRef<{ stepId: string; targetOffset: number } | null>(null);
 
   useEffect(() => {
     setTimeDrafts(
@@ -96,186 +225,934 @@ export function SettingsScreen() {
   }, [state.settings.checkinTimes]);
 
   useEffect(() => {
-    setTaskDrafts(state.settings.workTasks);
-  }, [state.settings.workTasks]);
+    setDailyReminderCountDraft(`${isFreeTier ? 1 : state.settings.dailyCheckinReminderCount}`);
+    setDailyReminderIntervalDraft(`${state.settings.dailyCheckinReminderIntervalMinutes}`);
+  }, [isFreeTier, state.settings.dailyCheckinReminderCount, state.settings.dailyCheckinReminderIntervalMinutes]);
 
   useEffect(() => {
-    return () => {
-      timesSaveAnimation.stopAnimation();
-      tasksSaveAnimation.stopAnimation();
-    };
-  }, [tasksSaveAnimation, timesSaveAnimation]);
+    if (!supabaseConfigured) {
+      setAuthSession(null);
+      return;
+    }
 
-  const triggerTimesSavedFeedback = () => {
-    const token = Date.now();
-    timesSaveFeedbackToken.current = token;
-    setIsTimesSavedFeedback(true);
+    let isMounted = true;
 
-    timesSaveAnimation.stopAnimation(() => {
-      timesSaveAnimation.setValue(0);
-      Animated.sequence([
-        Animated.timing(timesSaveAnimation, {
-          toValue: 1,
-          duration: 190,
-          easing: Easing.out(Easing.cubic),
-          useNativeDriver: true,
-        }),
-        Animated.delay(1200),
-        Animated.timing(timesSaveAnimation, {
-          toValue: 0,
-          duration: 190,
-          easing: Easing.in(Easing.cubic),
-          useNativeDriver: true,
-        }),
-      ]).start(({ finished }) => {
-        if (finished && timesSaveFeedbackToken.current === token) {
-          setIsTimesSavedFeedback(false);
+    void (async () => {
+      try {
+        const session = await getSupabaseSession();
+        if (isMounted) {
+          setAuthSession(session);
         }
-      });
+      } catch {
+        if (isMounted) {
+          setAuthSession(null);
+        }
+      }
+    })();
+
+    const unsubscribe = onSupabaseAuthStateChange((_event, session) => {
+      if (isMounted) {
+        setAuthSession(session);
+      }
     });
+
+    return () => {
+      isMounted = false;
+      unsubscribe();
+    };
+  }, [supabaseConfigured]);
+
+  useEffect(() => {
+    if (!authSession && state.settings.cloudSyncEnabled) {
+      setCloudSyncEnabled(false);
+    }
+  }, [authSession, setCloudSyncEnabled, state.settings.cloudSyncEnabled]);
+
+  const taskDraft = useMemo<TaskEditorDraft | undefined>(() => {
+    if (!modalState) {
+      return undefined;
+    }
+
+    const task = modalState.mode === 'edit-daily' ? state.dailyTasks.find((item) => item.id === modalState.taskId) : undefined;
+    if (modalState.mode === 'edit-daily' && !task) {
+      return undefined;
+    }
+
+    return {
+      taskType: 'daily',
+      title: task?.title ?? '',
+      dateISO: todayISO,
+      important: task?.important ?? false,
+      hasDueTime: !!task?.dueTime,
+      dueTime: task?.dueTime,
+      remindersEnabled: task?.remindersEnabled ?? false,
+      reminderCount: task?.reminderCount ?? DEFAULT_TASK_REMINDER_COUNT,
+      reminderIntervalMinutes: task?.reminderIntervalMinutes ?? DEFAULT_TASK_REMINDER_INTERVAL_MINUTES,
+      enabledWeekdays: task?.enabledWeekdays ?? [0, 1, 2, 3, 4, 5, 6],
+      applyToThisDayOnly: false,
+    };
+  }, [modalState, state.dailyTasks, todayISO]);
+
+  const promptUpgradeForFeature = (featureKey: ProFeatureKey, screen: string) => {
+    const now = new Date();
+    const nowISO = now.toISOString();
+    const gate = canUseFeature(featureKey, now);
+    const copy = getPaywallCopy('limit', featureKey);
+
+    trackEvent('feature_gate_hit', {
+      feature_key: featureKey,
+      used: gate.used,
+      limit: gate.limit,
+      screen,
+    });
+
+    const surface = canShowFullScreenPaywall(nowISO)
+      ? 'fullscreen'
+      : canShowInlinePaywall(nowISO)
+        ? 'inline'
+        : null;
+
+    if (surface) {
+      queuePaywallPrompt({
+        source: 'limit',
+        surface,
+        featureKey,
+        screen,
+        requestedAtISO: nowISO,
+      });
+    } else {
+      Alert.alert(copy.title, copy.body);
+    }
   };
 
-  const saveTimes = () => {
+  const onSaveTask = (draft: TaskEditorDraft) => {
+    if (draft.title.trim().length === 0) {
+      Alert.alert('Task title required', 'Please enter a task title.');
+      return;
+    }
+    if (!modalState) {
+      return;
+    }
+
+    const reminderCount = isSmartRemindersLocked ? 1 : draft.reminderCount;
+    const shouldTrackSmartReminders = !isSmartRemindersLocked && draft.hasDueTime && draft.remindersEnabled;
+
+    let mutationResult;
+    if (modalState.mode === 'create-daily') {
+      mutationResult = addDailyTask({
+        title: draft.title,
+        important: draft.important,
+        dueTime: draft.hasDueTime && draft.dueTime ? draft.dueTime : undefined,
+        remindersEnabled: draft.hasDueTime && draft.remindersEnabled,
+        reminderCount,
+        reminderIntervalMinutes: draft.reminderIntervalMinutes,
+        enabledWeekdays: draft.enabledWeekdays,
+      });
+    } else if (modalState.mode === 'edit-daily') {
+      mutationResult = updateDailyTask(modalState.taskId, {
+        title: draft.title,
+        important: draft.important,
+        dueTime: draft.hasDueTime && draft.dueTime ? draft.dueTime : null,
+        remindersEnabled: draft.hasDueTime && draft.remindersEnabled,
+        reminderCount,
+        reminderIntervalMinutes: draft.reminderIntervalMinutes,
+        enabledWeekdays: draft.enabledWeekdays,
+      });
+    }
+
+    if (mutationResult?.ok && shouldTrackSmartReminders) {
+      trackEvent('pro_feature_used', {
+        feature_key: 'smart_reminders',
+        tier: state.monetization.planTier,
+      });
+    }
+
+    return mutationResult;
+  };
+
+  const saveCheckinTimes = () => {
     if (timeDrafts.length === 0) {
       Alert.alert('Add a check-in time', 'At least one check-in time is required.');
       return;
     }
 
-    setCheckinTimes(
-      timeDrafts.map((draft) => ({
-        hour: sanitizeNumber(draft.hour, 23),
-        minute: sanitizeNumber(draft.minute, 59),
-      }))
+    const nextTimes: CheckinTime[] = timeDrafts.map((draft) => ({
+      hour: sanitizeNumber(draft.hour, 23),
+      minute: sanitizeNumber(draft.minute, 59),
+    }));
+    const reminderCount = isSmartRemindersLocked
+      ? 1
+      : sanitizeNumber(dailyReminderCountDraft, MAX_DAILY_CHECKIN_REMINDER_COUNT);
+    const reminderIntervalMinutes = sanitizeNumber(
+      dailyReminderIntervalDraft,
+      MAX_DAILY_CHECKIN_REMINDER_INTERVAL_MINUTES
     );
-    triggerTimesSavedFeedback();
-  };
+    const checkinResult = setCheckinTimes(nextTimes);
+    if (!checkinResult.ok) {
+      setCheckinTimesError(getFreeLimitErrorMessage(checkinResult.errorCode));
+      return;
+    }
 
-  const triggerTasksSavedFeedback = () => {
-    const token = Date.now();
-    tasksSaveFeedbackToken.current = token;
-    setIsTasksSavedFeedback(true);
+    setCheckinTimesError(null);
+    setDailyCheckinReminderSettings(reminderCount, reminderIntervalMinutes);
 
-    tasksSaveAnimation.stopAnimation(() => {
-      tasksSaveAnimation.setValue(0);
-      Animated.sequence([
-        Animated.timing(tasksSaveAnimation, {
-          toValue: 1,
-          duration: 190,
-          easing: Easing.out(Easing.cubic),
-          useNativeDriver: true,
-        }),
-        Animated.delay(1200),
-        Animated.timing(tasksSaveAnimation, {
-          toValue: 0,
-          duration: 190,
-          easing: Easing.in(Easing.cubic),
-          useNativeDriver: true,
-        }),
-      ]).start(({ finished }) => {
-        if (finished && tasksSaveFeedbackToken.current === token) {
-          setIsTasksSavedFeedback(false);
-        }
+    if (!isSmartRemindersLocked) {
+      trackEvent('pro_feature_used', {
+        feature_key: 'smart_reminders',
+        tier: state.monetization.planTier,
       });
-    });
+    }
   };
 
-  const saveTasks = () => {
-    if (taskDrafts.length === 0) {
-      Alert.alert('Add at least one task', 'You need at least one task to track progress.');
-      return;
+  const pendingReminderDeleteLabel = useMemo(() => {
+    if (pendingReminderDeleteIndex === null) {
+      return 'this check-in time';
+    }
+    const draft = timeDrafts[pendingReminderDeleteIndex];
+    if (!draft) {
+      return 'this check-in time';
     }
 
-    setWorkTasks(taskDrafts);
-    triggerTasksSavedFeedback();
+    const date = new Date();
+    date.setHours(sanitizeNumber(draft.hour, 23), sanitizeNumber(draft.minute, 59), 0, 0);
+    const formatted = new Intl.DateTimeFormat('en-US', {
+      hour: 'numeric',
+      minute: '2-digit',
+    }).format(date);
+    return formatted;
+  }, [pendingReminderDeleteIndex, timeDrafts]);
+
+  const removeReminderByIndex = (index: number) => {
+    setCheckinTimesError(null);
+    setTimeDrafts((previous) => previous.filter((_, itemIndex) => itemIndex !== index));
   };
 
-  const importCustomNotificationSound = async () => {
-    const result = await DocumentPicker.getDocumentAsync({
-      type: 'audio/mpeg',
-      copyToCacheDirectory: true,
-      multiple: false,
-    });
+  const closeReminderDeleteConfirmation = () => setPendingReminderDeleteIndex(null);
 
-    if (result.canceled || result.assets.length === 0) {
+  const confirmDeleteReminder = (index: number) => {
+    if (timeDrafts.length === 1) {
+      Alert.alert('At least one time required', 'You need at least one check-in time.');
       return;
     }
 
-    const selectedAsset = result.assets[0];
-    const lowerName = selectedAsset.name.toLowerCase();
-    const isMp3 = lowerName.endsWith('.mp3') || selectedAsset.mimeType === 'audio/mpeg';
+    setPendingReminderDeleteIndex(index);
+  };
 
-    if (!isMp3) {
-      Alert.alert('MP3 only', 'Please choose an .mp3 file.');
+  const confirmReminderDeleteFromModal = () => {
+    if (pendingReminderDeleteIndex === null) {
       return;
     }
 
+    if (timeDrafts.length === 1) {
+      Alert.alert('At least one time required', 'You need at least one check-in time.');
+    } else {
+      removeReminderByIndex(pendingReminderDeleteIndex);
+    }
+
+    closeReminderDeleteConfirmation();
+  };
+
+  const handleAddCheckinTime = () => {
+    if (isSmartRemindersLocked && timeDrafts.length >= 2) {
+      promptUpgradeForFeature('smart_reminders', 'settings_checkin_times');
+      return;
+    }
+
+    setCheckinTimesError(null);
+    setTimeDrafts((previous) => [...previous, { hour: '9', minute: '00' }]);
+  };
+
+  const handleSignOut = async () => {
+    setAuthBusy(true);
     try {
-      const persistedUri = await persistCustomNotificationSound(selectedAsset.uri);
-      if (state.settings.customNotificationSoundUri && state.settings.customNotificationSoundUri !== persistedUri) {
-        await removePersistedNotificationSound(state.settings.customNotificationSoundUri);
-      }
-
-      setNotificationSound({
-        mode: 'custom',
-        uri: persistedUri,
-        name: selectedAsset.name,
-      });
-
-      const didPlay = await playNotificationSoundFromUri(persistedUri);
-      if (!didPlay) {
-        Alert.alert('Sound imported', 'Saved, but preview playback failed on this device.');
-      }
-    } catch {
-      Alert.alert('Import failed', 'Could not import this sound file. Please try another .mp3.');
+      await signOutSupabase();
+      setCloudSyncEnabled(false);
+      setIsPasswordEditorOpen(false);
+      setNextPassword('');
+      setConfirmPassword('');
+    } catch (error) {
+      Alert.alert('Sign out failed', getErrorMessage(error));
+    } finally {
+      setAuthBusy(false);
     }
   };
 
-  const useDefaultNotificationSound = () => {
-    const previousCustomSoundUri = state.settings.customNotificationSoundUri;
-    setNotificationSound({ mode: 'default' });
-    void removePersistedNotificationSound(previousCustomSoundUri);
-  };
-
-  const previewCustomSound = () => {
-    if (!customSoundUri) {
+  const runAccountDeletion = async () => {
+    if (!authSession) {
+      Alert.alert('Not signed in', 'Sign in first to delete your account.');
       return;
     }
 
-    void (async () => {
-      const didPlay = await playNotificationSoundFromUri(customSoundUri);
-      if (!didPlay) {
-        Alert.alert('Playback failed', 'This sound could not be played.');
-      }
-    })();
+    setAuthBusy(true);
+    try {
+      await deleteMyAccount();
+      setCloudSyncEnabled(false);
+      setIsPasswordEditorOpen(false);
+      setNextPassword('');
+      setConfirmPassword('');
+      Alert.alert('Account deleted', 'Your account and cloud data were permanently deleted.');
+    } catch (error) {
+      Alert.alert('Delete account failed', getErrorMessage(error));
+    } finally {
+      setAuthBusy(false);
+    }
   };
+
+  const handleDeleteAccount = () => {
+    Alert.alert(
+      'Delete account permanently?',
+      'This will permanently delete your account and cloud data. This action cannot be undone.',
+      [
+        {
+          text: 'Cancel',
+          style: 'cancel',
+        },
+        {
+          text: 'Delete permanently',
+          style: 'destructive',
+          onPress: () => {
+            void runAccountDeletion();
+          },
+        },
+      ]
+    );
+  };
+
+  const handlePasswordUpdate = async () => {
+    if (!authSession) {
+      Alert.alert('Not signed in', 'Sign in first to update your password.');
+      return;
+    }
+
+    const trimmedPassword = nextPassword.trim();
+    if (trimmedPassword.length < 8) {
+      Alert.alert('Password too short', 'Use at least 8 characters.');
+      return;
+    }
+    if (trimmedPassword !== confirmPassword.trim()) {
+      Alert.alert('Passwords do not match', 'Re-enter both password fields.');
+      return;
+    }
+
+    setPasswordBusy(true);
+    try {
+      await updateAccountPassword(trimmedPassword);
+      setNextPassword('');
+      setConfirmPassword('');
+      setIsPasswordEditorOpen(false);
+      Alert.alert('Password updated', 'Your password has been changed.');
+    } catch (error) {
+      Alert.alert('Password update failed', getErrorMessage(error));
+    } finally {
+      setPasswordBusy(false);
+    }
+  };
+
+  const handleRestartOnboardingForTesting = async () => {
+    if (!onRestartOnboardingForTesting) {
+      Alert.alert('Unavailable', 'Onboarding reset is not available in this build.');
+      return;
+    }
+
+    setOnboardingResetBusy(true);
+    try {
+      await onRestartOnboardingForTesting();
+    } catch (error) {
+      Alert.alert('Could not start onboarding', getErrorMessage(error));
+    } finally {
+      setOnboardingResetBusy(false);
+    }
+  };
+
+  const handleRestartTutorialForTesting = async () => {
+    if (!onRestartTutorialForTesting) {
+      Alert.alert('Unavailable', 'Tutorial reset is not available in this build.');
+      return;
+    }
+
+    setTutorialResetBusy(true);
+    try {
+      await onRestartTutorialForTesting();
+    } catch (error) {
+      Alert.alert('Could not start tutorial', getErrorMessage(error));
+    } finally {
+      setTutorialResetBusy(false);
+    }
+  };
+
+  const handleEnableNotifications = async () => {
+    if (notificationPermissionBusy) {
+      return;
+    }
+
+    setNotificationPermissionBusy(true);
+    try {
+      const granted = await requestNotificationPermissions();
+      setNotificationsEnabled(granted);
+      if (!granted) {
+        Alert.alert('Notifications not enabled', 'Allow notifications in your device settings, then try again.');
+      }
+    } catch (error) {
+      Alert.alert('Could not enable notifications', getErrorMessage(error));
+    } finally {
+      setNotificationPermissionBusy(false);
+    }
+  };
+
+  const handleSendTaskNotificationTest = async () => {
+    if (notificationPermissionBusy) {
+      return;
+    }
+
+    const firstOneTimeTask = state.oneTimeTasks.slice().sort(compareOneTimeTasksBySchedule)[0];
+    if (!firstOneTimeTask) {
+      Alert.alert('No one-time tasks', 'Add a one-time task first, then run this test.');
+      return;
+    }
+
+    setNotificationPermissionBusy(true);
+    try {
+      const granted = await requestNotificationPermissions();
+      setNotificationsEnabled(granted);
+      if (!granted) {
+        Alert.alert('Notifications not enabled', 'Allow notifications in your device settings, then try again.');
+        return;
+      }
+
+      const scheduledId = await scheduleOneTimeTaskTestNotification({
+        taskId: firstOneTimeTask.id,
+        taskTitle: firstOneTimeTask.title,
+        dateISO: firstOneTimeTask.dateISO,
+      });
+      if (!scheduledId) {
+        Alert.alert('Test notification not sent', 'Could not schedule the test notification. Try again.');
+        return;
+      }
+
+      Alert.alert(
+        'Test notification sent',
+        `A notification was queued for "${firstOneTimeTask.title}". Tap it to open quick complete.`
+      );
+    } catch (error) {
+      Alert.alert('Could not send test notification', getErrorMessage(error));
+    } finally {
+      setNotificationPermissionBusy(false);
+    }
+  };
+
+  const handleCloudSyncToggle = () => {
+    if (!authSession) {
+      Alert.alert('Not signed in', 'Sign in first to use cloud backup.');
+      return;
+    }
+
+    const nextEnabled = !state.settings.cloudSyncEnabled;
+    setCloudSyncEnabled(nextEnabled);
+    if (nextEnabled) {
+      trackEvent('pro_feature_used', {
+        feature_key: 'cloud_sync',
+        tier: state.monetization.planTier,
+      });
+    }
+  };
+
+  const moveTodaySection = (sectionId: TodayScreenSectionId, direction: -1 | 1) => {
+    const fromIndex = state.settings.todayScreenSections.findIndex((section) => section.id === sectionId);
+    if (fromIndex < 0) {
+      return;
+    }
+    setTodayScreenSections(moveSection(state.settings.todayScreenSections, fromIndex, direction));
+  };
+
+  const moveHistorySection = (sectionId: HistoryScreenSectionId, direction: -1 | 1) => {
+    const fromIndex = state.settings.historyScreenSections.findIndex((section) => section.id === sectionId);
+    if (fromIndex < 0) {
+      return;
+    }
+    setHistoryScreenSections(moveSection(state.settings.historyScreenSections, fromIndex, direction));
+  };
+
+  const toggleTodaySection = (sectionId: TodayScreenSectionId, enabled: boolean) => {
+    let nextSections = state.settings.todayScreenSections.map((section) =>
+      section.id === sectionId ? { ...section, enabled } : section
+    );
+
+    if (!enabled && sectionId === TODAY_DAILY_TASKS_SECTION_ID) {
+      const oneTimeSection = nextSections.find((section) => section.id === TODAY_ONE_TIME_TASKS_SECTION_ID);
+      if (oneTimeSection && !oneTimeSection.enabled) {
+        nextSections = nextSections.map((section) =>
+          section.id === TODAY_ONE_TIME_TASKS_SECTION_ID ? { ...section, enabled: true } : section
+        );
+      }
+    }
+
+    if (!enabled && sectionId === TODAY_ONE_TIME_TASKS_SECTION_ID) {
+      const dailySection = nextSections.find((section) => section.id === TODAY_DAILY_TASKS_SECTION_ID);
+      if (dailySection && !dailySection.enabled) {
+        nextSections = nextSections.map((section) =>
+          section.id === TODAY_DAILY_TASKS_SECTION_ID ? { ...section, enabled: true } : section
+        );
+      }
+    }
+
+    setTodayScreenSections(nextSections);
+  };
+
+  const toggleHistorySection = (sectionId: HistoryScreenSectionId, enabled: boolean) => {
+    if (sectionId === HISTORY_CALENDAR_SECTION_ID) {
+      return;
+    }
+    const nextSections = state.settings.historyScreenSections.map((section) =>
+      section.id === sectionId ? { ...section, enabled } : section
+    );
+    setHistoryScreenSections(nextSections);
+  };
+
+  const signedInEmail = authSession?.user.email ?? null;
+  const updateTimeDraft = (index: number, patch: Partial<TimeDraft>) => {
+    setCheckinTimesError(null);
+    setTimeDrafts((previous) =>
+      previous.map((entry, itemIndex) => (itemIndex === index ? { ...entry, ...patch } : entry))
+    );
+  };
+
+  const renderTaskRow = (task: DailyTask, onEdit: () => void, compactTopSpacing = false) => (
+    <View key={task.id} style={[styles.taskRow, compactTopSpacing && styles.taskRowCompactTop]}>
+      <View style={styles.taskRowTextWrap}>
+        <Text style={[styles.taskRowTitle, { fontFamily: fontWeightFamily(fontFamily, 'semiBold') }]}>{task.title}</Text>
+        <Text style={[styles.taskRowMeta, { fontFamily }]}>{`${formatWeekdayLabel(task.enabledWeekdays)} - ${formatTaskMeta(task)}`}</Text>
+      </View>
+      <View style={styles.taskRowActions}>
+        <Pressable onPress={onEdit} style={styles.taskActionButton}>
+          <Text style={[styles.taskActionButtonText, { fontFamily }]}>Edit</Text>
+        </Pressable>
+      </View>
+    </View>
+  );
+
+  useEffect(() => {
+    if (tutorial.tutorialState.status !== 'in-progress') {
+      lastTutorialAutoScrollRef.current = null;
+      return;
+    }
+
+    const stepId = tutorial.tutorialState.currentStepId;
+    if (!SETTINGS_AUTOSCROLL_TUTORIAL_STEP_IDS.has(stepId)) {
+      lastTutorialAutoScrollRef.current = null;
+      return;
+    }
+
+    const anchorRect = tutorial.activeAnchorRect;
+    if (!anchorRect) {
+      return;
+    }
+
+    const targetCenterY = windowHeight * 0.52;
+    const anchorCenterY = anchorRect.y + anchorRect.height / 2;
+    const delta = anchorCenterY - targetCenterY;
+    if (Math.abs(delta) < 24) {
+      return;
+    }
+
+    const nextOffset = Math.max(0, scrollOffsetRef.current + delta);
+    const last = lastTutorialAutoScrollRef.current;
+    if (last && last.stepId === stepId && Math.abs(last.targetOffset - nextOffset) < 8) {
+      return;
+    }
+
+    lastTutorialAutoScrollRef.current = {
+      stepId,
+      targetOffset: nextOffset,
+    };
+    requestAnimationFrame(() => {
+      mainScrollRef.current?.scrollTo({ y: nextOffset, animated: true });
+    });
+  }, [
+    tutorial.activeAnchorRect?.height,
+    tutorial.activeAnchorRect?.width,
+    tutorial.activeAnchorRect?.x,
+    tutorial.activeAnchorRect?.y,
+    tutorial.tutorialState.currentStepId,
+    tutorial.tutorialState.status,
+    windowHeight,
+  ]);
 
   return (
     <SafeAreaView edges={['top', 'left', 'right']} style={styles.safeArea}>
-      <ScrollView contentContainerStyle={styles.content}>
-        <Text style={[styles.header, { fontFamily: fontWeightFamily(fontFamily, 'bold') }]}>Settings</Text>
+      <ScrollView
+        ref={mainScrollRef}
+        contentContainerStyle={styles.content}
+        onScroll={(event) => {
+          scrollOffsetRef.current = event.nativeEvent.contentOffset.y;
+        }}
+        scrollEventThrottle={16}
+      >
+        <View style={styles.headerRow}>
+          <TutorialAnchor id="settings-back-button">
+            <Pressable
+              accessibilityRole="button"
+              accessibilityLabel="Go back"
+              onPress={() => navigation.goBack()}
+              style={styles.backButton}
+            >
+              <ChevronLeftIcon color={colors.textPrimary} size={22} strokeWidth={2.4} />
+            </Pressable>
+          </TutorialAnchor>
+          <Text style={[styles.header, { fontFamily: fontWeightFamily(fontFamily, 'bold') }]}>Settings</Text>
+          <View style={styles.headerSpacer} />
+        </View>
 
-        <View style={styles.sectionCard}>
-          <Text
-            style={[
-              styles.sectionTitle,
-              styles.centeredTitle,
-              { fontFamily: fontWeightFamily(fontFamily, 'semiBold') },
-            ]}
-          >
-            Check-in times
+        <View style={styles.sectionTitleBlock}>
+          <Text style={[styles.sectionTitle, styles.sectionTitleOutside, { fontFamily: fontWeightFamily(fontFamily, 'semiBold') }]}>
+            Appearance
           </Text>
+          <View style={[styles.sectionCard, styles.sectionCardBoxed]}>
+          <View style={styles.toggleRow}>
+            <View style={styles.toggleLabelWrap}>
+              <Text style={[styles.toggleLabel, { fontFamily }]}>Use device appearance</Text>
+              <Text style={[styles.toggleDescription, { fontFamily }]}>Matches your phone's system theme.</Text>
+            </View>
+            <Switch
+              value={followsSystemTheme}
+              onValueChange={(enabled) => {
+                setThemePreference(enabled ? 'system' : themeMode);
+              }}
+              trackColor={{ false: colors.borderStrong, true: colors.accent }}
+              thumbColor={colors.surface}
+              ios_backgroundColor={colors.borderStrong}
+            />
+          </View>
+          <View style={[styles.toggleRow, followsSystemTheme && styles.toggleRowDisabled]}>
+            <View style={styles.toggleLabelWrap}>
+              <Text style={[styles.toggleLabel, { fontFamily }]}>Dark mode</Text>
+              <Text style={[styles.toggleDescription, { fontFamily }]}>Use a deep dark theme with a subtle blue tint.</Text>
+            </View>
+            <Switch
+              value={themeMode === 'dark'}
+              onValueChange={(enabled) => {
+                setThemePreference(enabled ? 'dark' : 'light');
+              }}
+              disabled={followsSystemTheme}
+              trackColor={{ false: colors.borderStrong, true: colors.accent }}
+              thumbColor={colors.surface}
+              ios_backgroundColor={colors.borderStrong}
+            />
+          </View>
+          </View>
+        </View>
+
+        <View style={styles.sectionTitleBlock}>
+          <Text style={[styles.sectionTitle, styles.sectionTitleOutside, { fontFamily: fontWeightFamily(fontFamily, 'semiBold') }]}>
+            Layout and sections
+          </Text>
+          <View style={[styles.sectionCard, styles.sectionCardBoxed]}>
+            <Pressable
+              onPress={() => setIsCustomizationExpanded((current) => !current)}
+              style={styles.customizeToggleButton}
+            >
+              <View style={styles.toggleLabelWrap}>
+                <Text style={[styles.toggleLabel, { fontFamily }]}>Customize what you need for the app</Text>
+                <Text style={[styles.toggleDescription, { fontFamily }]}>
+                  Show or hide sections and move them up or down.
+                </Text>
+              </View>
+              {isCustomizationExpanded ? (
+                <ChevronUpIcon color={colors.textSecondary} size={18} strokeWidth={2.4} />
+              ) : (
+                <ChevronDownIcon color={colors.textSecondary} size={18} strokeWidth={2.4} />
+              )}
+            </Pressable>
+
+            {isCustomizationExpanded ? (
+              <>
+                <View style={styles.apiDivider} />
+
+                <Text style={[styles.customizeGroupTitle, { fontFamily: fontWeightFamily(fontFamily, 'semiBold') }]}>
+                  Today screen
+                </Text>
+                {state.settings.todayScreenSections.map((section, index) => {
+                  const isFirst = index === 0;
+                  const isLast = index === state.settings.todayScreenSections.length - 1;
+
+                  return (
+                    <View key={`today-section-${section.id}`} style={styles.customizeSectionRow}>
+                      <Text style={[styles.customizeSectionLabel, { fontFamily }]}>{TODAY_SECTION_LABELS[section.id]}</Text>
+                      <View style={styles.customizeRowActions}>
+                        <Switch
+                          value={section.enabled}
+                          onValueChange={(enabled) => toggleTodaySection(section.id, enabled)}
+                          trackColor={{ false: colors.borderStrong, true: colors.accent }}
+                          thumbColor={colors.surface}
+                          ios_backgroundColor={colors.borderStrong}
+                        />
+                        <View style={styles.customizeMoveButtons}>
+                          {isFirst ? (
+                            <View style={styles.customizeMovePlaceholder} />
+                          ) : (
+                            <Pressable
+                              onPress={() => moveTodaySection(section.id, -1)}
+                              style={styles.customizeMoveButton}
+                              accessibilityRole="button"
+                              accessibilityLabel={`Move ${TODAY_SECTION_LABELS[section.id]} up`}
+                            >
+                              <ChevronUpIcon color={colors.textPrimary} size={16} strokeWidth={2.6} />
+                            </Pressable>
+                          )}
+                          {isLast ? (
+                            <View style={styles.customizeMovePlaceholder} />
+                          ) : (
+                            <Pressable
+                              onPress={() => moveTodaySection(section.id, 1)}
+                              style={styles.customizeMoveButton}
+                              accessibilityRole="button"
+                              accessibilityLabel={`Move ${TODAY_SECTION_LABELS[section.id]} down`}
+                            >
+                              <ChevronDownIcon color={colors.textPrimary} size={16} strokeWidth={2.6} />
+                            </Pressable>
+                          )}
+                        </View>
+                      </View>
+                    </View>
+                  );
+                })}
+
+                <View style={styles.apiDivider} />
+
+                <Text style={[styles.customizeGroupTitle, { fontFamily: fontWeightFamily(fontFamily, 'semiBold') }]}>
+                  History screen
+                </Text>
+                {state.settings.historyScreenSections.map((section, index) => {
+                  const isFirst = index === 0;
+                  const isLast = index === state.settings.historyScreenSections.length - 1;
+                  const isCalendar = section.id === HISTORY_CALENDAR_SECTION_ID;
+
+                  return (
+                    <View key={`history-section-${section.id}`} style={styles.customizeSectionRow}>
+                      <View style={styles.customizeSectionTextWrap}>
+                        <Text style={[styles.customizeSectionLabel, { fontFamily }]}>{HISTORY_SECTION_LABELS[section.id]}</Text>
+                        {isCalendar ? (
+                          <Text style={[styles.customizeSectionMeta, { fontFamily }]}>Always enabled</Text>
+                        ) : null}
+                      </View>
+                      <View style={styles.customizeRowActions}>
+                        <Switch
+                          value={section.enabled}
+                          onValueChange={(enabled) => toggleHistorySection(section.id, enabled)}
+                          disabled={isCalendar}
+                          trackColor={{ false: colors.borderStrong, true: colors.accent }}
+                          thumbColor={colors.surface}
+                          ios_backgroundColor={colors.borderStrong}
+                        />
+                        <View style={styles.customizeMoveButtons}>
+                          {isFirst ? (
+                            <View style={styles.customizeMovePlaceholder} />
+                          ) : (
+                            <Pressable
+                              onPress={() => moveHistorySection(section.id, -1)}
+                              style={styles.customizeMoveButton}
+                              accessibilityRole="button"
+                              accessibilityLabel={`Move ${HISTORY_SECTION_LABELS[section.id]} up`}
+                            >
+                              <ChevronUpIcon color={colors.textPrimary} size={16} strokeWidth={2.6} />
+                            </Pressable>
+                          )}
+                          {isLast ? (
+                            <View style={styles.customizeMovePlaceholder} />
+                          ) : (
+                            <Pressable
+                              onPress={() => moveHistorySection(section.id, 1)}
+                              style={styles.customizeMoveButton}
+                              accessibilityRole="button"
+                              accessibilityLabel={`Move ${HISTORY_SECTION_LABELS[section.id]} down`}
+                            >
+                              <ChevronDownIcon color={colors.textPrimary} size={16} strokeWidth={2.6} />
+                            </Pressable>
+                          )}
+                        </View>
+                      </View>
+                    </View>
+                  );
+                })}
+              </>
+            ) : null}
+          </View>
+        </View>
+
+        <View style={styles.sectionTitleBlock}>
+          <Text style={[styles.sectionTitle, styles.sectionTitleOutside, { fontFamily: fontWeightFamily(fontFamily, 'semiBold') }]}>
+            Account
+          </Text>
+          <View style={[styles.sectionCard, styles.sectionCardBoxed]}>
+            <Text style={[styles.toggleLabel, { fontFamily }]}>Signed in as</Text>
+            <Text style={[styles.toggleDescription, { fontFamily }]}>{signedInEmail ?? 'Unknown account'}</Text>
+
+            <View style={styles.apiDivider} />
+
+            <Text style={[styles.toggleLabel, { fontFamily }]}>AI access</Text>
+            <Text style={[styles.toggleDescription, { fontFamily }]}>
+              AI is available inside the app without extra account connections.
+            </Text>
+
+            <View style={styles.apiDivider} />
+
+            <Text style={[styles.toggleLabel, { fontFamily }]}>Subscription status</Text>
+            <Text style={[styles.toggleDescription, { fontFamily }]}>
+              {billingMode === 'OFF'
+                ? 'Billing is disabled in this build.'
+                : entitlementSnapshot.isEntitled
+                  ? 'Pro access is active.'
+                  : 'No active subscription detected.'}
+            </Text>
+
+            <View style={styles.apiDivider} />
+
+            <View style={styles.toggleRow}>
+              <View style={styles.toggleLabelWrap}>
+                <Text style={[styles.toggleLabel, { fontFamily }]}>Cloud backup</Text>
+                <Text style={[styles.toggleDescription, { fontFamily }]}>
+                  {state.settings.cloudSyncEnabled
+                    ? 'Cloud backup is enabled for this account.'
+                    : 'Keep your system backed up across devices.'}
+                </Text>
+              </View>
+              <Switch
+                value={state.settings.cloudSyncEnabled}
+                onValueChange={handleCloudSyncToggle}
+                trackColor={{ false: colors.borderStrong, true: colors.accent }}
+                thumbColor={colors.surface}
+              />
+            </View>
+
+            <Pressable
+              onPress={() => setIsPasswordEditorOpen((current) => !current)}
+              style={styles.secondaryAction}
+              disabled={passwordBusy || authBusy}
+            >
+              <Text style={[styles.secondaryActionText, { fontFamily }]}>
+                {isPasswordEditorOpen ? 'Cancel password change' : 'Change password'}
+              </Text>
+            </Pressable>
+
+            {isPasswordEditorOpen ? (
+              <View style={styles.passwordFormWrap}>
+                <TextInput
+                  value={nextPassword}
+                  onChangeText={setNextPassword}
+                  secureTextEntry
+                  editable={!passwordBusy}
+                  autoCapitalize="none"
+                  autoCorrect={false}
+                  placeholder="New password (min 8 chars)"
+                  placeholderTextColor={colors.textSecondary}
+                  style={[styles.authInput, { fontFamily }]}
+                />
+                <TextInput
+                  value={confirmPassword}
+                  onChangeText={setConfirmPassword}
+                  secureTextEntry
+                  editable={!passwordBusy}
+                  autoCapitalize="none"
+                  autoCorrect={false}
+                  placeholder="Confirm new password"
+                  placeholderTextColor={colors.textSecondary}
+                  style={[styles.authInput, { fontFamily }]}
+                />
+                <Pressable onPress={() => void handlePasswordUpdate()} style={styles.primaryAction} disabled={passwordBusy}>
+                  <Text style={[styles.primaryActionText, { fontFamily: fontWeightFamily(fontFamily, 'semiBold') }]}>
+                    {passwordBusy ? 'Saving...' : 'Save password'}
+                  </Text>
+                </Pressable>
+              </View>
+            ) : null}
+
+            <Pressable onPress={handleDeleteAccount} style={styles.dangerAction} disabled={authBusy}>
+              <Text style={[styles.dangerActionText, { fontFamily }]}>Delete account permanently</Text>
+            </Pressable>
+
+            <Pressable onPress={() => void handleSignOut()} style={styles.dangerAction} disabled={authBusy}>
+              <Text style={[styles.dangerActionText, { fontFamily }]}>{authBusy ? 'Signing out...' : 'Log out'}</Text>
+            </Pressable>
+          </View>
+        </View>
+
+        <View style={styles.sectionTitleBlock}>
+          <Text style={[styles.sectionTitle, styles.sectionTitleOutside, { fontFamily: fontWeightFamily(fontFamily, 'semiBold') }]}>
+            Testing
+          </Text>
+          <View style={[styles.sectionCard, styles.sectionCardBoxed]}>
+            <Text style={[styles.toggleDescription, { fontFamily }]}>Re-run onboarding flow from the beginning.</Text>
+            <Pressable
+              onPress={() => void handleRestartOnboardingForTesting()}
+              style={styles.secondaryAction}
+              disabled={onboardingResetBusy}
+            >
+              <Text style={[styles.secondaryActionText, { fontFamily }]}>
+                {onboardingResetBusy ? 'Starting onboarding...' : 'Start onboarding flow'}
+              </Text>
+            </Pressable>
+
+            <View style={styles.apiDivider} />
+
+            <Text style={[styles.toggleDescription, { fontFamily }]}>
+              Restart the post-onboarding tutorial checklist and coach marks.
+            </Text>
+            <Pressable
+              onPress={() => void handleRestartTutorialForTesting()}
+              style={styles.secondaryAction}
+              disabled={tutorialResetBusy}
+            >
+              <Text style={[styles.secondaryActionText, { fontFamily }]}>
+                {tutorialResetBusy ? 'Starting tutorial...' : 'Start tutorial'}
+              </Text>
+            </Pressable>
+          </View>
+        </View>
+
+        <View style={styles.sectionTitleBlock}>
+          <Text style={[styles.sectionTitle, styles.sectionTitleOutside, { fontFamily: fontWeightFamily(fontFamily, 'semiBold') }]}>
+            Notifications
+          </Text>
+          <View style={[styles.sectionCard, styles.sectionCardBoxed]}>
+            <Text style={[styles.toggleDescription, { fontFamily }]}>
+              {state.settings.notificationsEnabled ? 'Notifications are enabled.' : 'Notifications are currently disabled.'}
+            </Text>
+            <Pressable
+              onPress={() => void handleEnableNotifications()}
+              style={styles.secondaryAction}
+              disabled={notificationPermissionBusy}
+            >
+              <Text style={[styles.secondaryActionText, { fontFamily }]}>
+                {notificationPermissionBusy ? 'Checking permission...' : 'Enable notifications'}
+              </Text>
+            </Pressable>
+            <View style={styles.apiDivider} />
+            <Text style={[styles.toggleDescription, { fontFamily }]}>
+              Send a test reminder for the first one-time task in your list.
+            </Text>
+            <Pressable
+              onPress={() => void handleSendTaskNotificationTest()}
+              style={styles.secondaryAction}
+              disabled={notificationPermissionBusy}
+            >
+              <Text style={[styles.secondaryActionText, { fontFamily }]}>
+                {notificationPermissionBusy ? 'Sending test notification...' : 'Send test task notification'}
+              </Text>
+            </Pressable>
+          </View>
+        </View>
+
+        <View style={styles.sectionTitleBlock}>
+          <Text style={[styles.sectionTitle, styles.sectionTitleOutside, { fontFamily: fontWeightFamily(fontFamily, 'semiBold') }]}>
+            Daily check-in times
+          </Text>
+          <TutorialAnchor id="settings-daily-checkin-section">
+            <View style={[styles.sectionCard, styles.sectionCardBoxed]}>
 
           {timeDrafts.map((draft, index) => (
-            <View key={`time-${index}`} style={[styles.timeRow, styles.centeredTimeRow]}>
+            <View key={`time-${index}`} style={styles.timeRow}>
               <TextInput
                 value={draft.hour}
-                onChangeText={(value) => {
-                  setTimeDrafts((previous) =>
-                    previous.map((entry, itemIndex) =>
-                      itemIndex === index ? { ...entry, hour: value } : entry
-                    )
-                  );
-                }}
+                onChangeText={(value) => updateTimeDraft(index, { hour: value })}
                 keyboardType="number-pad"
                 maxLength={2}
                 style={[styles.timeInput, { fontFamily }]}
@@ -285,13 +1162,7 @@ export function SettingsScreen() {
               <Text style={[styles.timeSeparator, { fontFamily: fontWeightFamily(fontFamily, 'semiBold') }]}>:</Text>
               <TextInput
                 value={draft.minute}
-                onChangeText={(value) => {
-                  setTimeDrafts((previous) =>
-                    previous.map((entry, itemIndex) =>
-                      itemIndex === index ? { ...entry, minute: value } : entry
-                    )
-                  );
-                }}
+                onChangeText={(value) => updateTimeDraft(index, { minute: value })}
                 keyboardType="number-pad"
                 maxLength={2}
                 style={[styles.timeInput, { fontFamily }]}
@@ -300,9 +1171,7 @@ export function SettingsScreen() {
               />
 
               <Pressable
-                onPress={() => {
-                  setTimeDrafts((previous) => previous.filter((_, itemIndex) => itemIndex !== index));
-                }}
+                onPress={() => confirmDeleteReminder(index)}
                 style={styles.removeTimeButton}
               >
                 <Text style={[styles.removeTimeButtonText, { fontFamily }]}>Remove</Text>
@@ -310,359 +1179,470 @@ export function SettingsScreen() {
             </View>
           ))}
 
-          <View style={styles.inlineActions}>
-            <Pressable
-              onPress={() => setTimeDrafts((previous) => [...previous, { hour: '9', minute: '00' }])}
-              style={styles.secondaryAction}
-            >
-              <Text style={[styles.secondaryActionText, { fontFamily }]}>Add time</Text>
-            </Pressable>
-
-            <Pressable onPress={saveTimes} style={[styles.primaryAction, isTimesSavedFeedback && styles.primaryActionSaved]}>
-              <View style={styles.primaryActionLabelWrap}>
-                <Animated.Text
-                  style={[
-                    styles.primaryActionText,
-                    styles.primaryActionAnimatedLabel,
-                    {
-                      fontFamily: fontWeightFamily(fontFamily, 'semiBold'),
-                      opacity: saveTimesLabelOpacity,
-                      transform: [{ translateY: saveTimesLabelTranslateY }],
-                    },
-                  ]}
-                >
-                  Save times
-                </Animated.Text>
-                <Animated.Text
-                  style={[
-                    styles.primaryActionText,
-                    styles.primaryActionAnimatedLabel,
-                    styles.primaryActionSavedText,
-                    {
-                      fontFamily: fontWeightFamily(fontFamily, 'semiBold'),
-                      opacity: timesSavedLabelOpacity,
-                      transform: [{ translateY: timesSavedLabelTranslateY }],
-                    },
-                  ]}
-                >
-                  Times saved
-                </Animated.Text>
-              </View>
-            </Pressable>
-          </View>
-        </View>
-
-        <View style={styles.sectionCard}>
-          <Text style={[styles.sectionTitle, { fontFamily: fontWeightFamily(fontFamily, 'semiBold') }]}>Work tasks</Text>
-          {taskDrafts.map((draft, index) => (
-            <View key={`task-${index}`} style={styles.timeRow}>
-              <TextInput
-                value={draft}
-                onChangeText={(value) => {
-                  setTaskDrafts((previous) => previous.map((entry, itemIndex) => (itemIndex === index ? value : entry)));
-                }}
-                style={[styles.taskInput, { fontFamily }]}
-                placeholder={`Task ${index + 1}`}
-                placeholderTextColor={colors.textSecondary}
-              />
-
+          {showSmartReminderLockCard ? (
+            <>
               <Pressable
-                onPress={() => {
-                  if (taskDrafts.length === 1) {
-                    Alert.alert('At least one task required', 'You need at least one task.');
-                    return;
-                  }
-
-                  setTaskDrafts((previous) => previous.filter((_, itemIndex) => itemIndex !== index));
-                }}
-                style={styles.removeTimeButton}
+                onPress={() => promptUpgradeForFeature('smart_reminders', 'settings_checkin_times')}
+                style={styles.lockedFeatureCard}
               >
-                <Text style={[styles.removeTimeButtonText, { fontFamily }]}>Remove</Text>
-              </Pressable>
-            </View>
-          ))}
-
-          <View style={styles.inlineActions}>
-            <Pressable
-              onPress={() => setTaskDrafts((previous) => [...previous, `Task ${previous.length + 1}`])}
-              style={styles.secondaryAction}
-            >
-              <Text style={[styles.secondaryActionText, { fontFamily }]}>Add task</Text>
-            </Pressable>
-
-            <Pressable onPress={saveTasks} style={[styles.primaryAction, isTasksSavedFeedback && styles.primaryActionSaved]}>
-              <View style={styles.primaryActionLabelWrap}>
-                <Animated.Text
-                  style={[
-                    styles.primaryActionText,
-                    styles.primaryActionAnimatedLabel,
-                    {
-                      fontFamily: fontWeightFamily(fontFamily, 'semiBold'),
-                      opacity: saveTasksLabelOpacity,
-                      transform: [{ translateY: saveTasksLabelTranslateY }],
-                    },
-                  ]}
-                >
-                  Save tasks
-                </Animated.Text>
-                <Animated.Text
-                  style={[
-                    styles.primaryActionText,
-                    styles.primaryActionAnimatedLabel,
-                    styles.primaryActionSavedText,
-                    {
-                      fontFamily: fontWeightFamily(fontFamily, 'semiBold'),
-                      opacity: tasksSavedLabelOpacity,
-                      transform: [{ translateY: tasksSavedLabelTranslateY }],
-                    },
-                  ]}
-                >
-                  Tasks saved
-                </Animated.Text>
-              </View>
-            </Pressable>
-          </View>
-          <Text style={[styles.helperText, { fontFamily }]}>You can use as few as one task.</Text>
-        </View>
-
-        <View style={styles.sectionCard}>
-          <Text style={[styles.sectionTitle, { fontFamily: fontWeightFamily(fontFamily, 'semiBold') }]}>Notification sound</Text>
-          <Text style={[styles.helperText, { fontFamily }]}>Scheduled reminders use your system notification sound.</Text>
-          <Text style={[styles.helperText, { fontFamily }]}>
-            Imported .mp3 plays when reminders arrive while the app is open.
-          </Text>
-          <Text style={[styles.helperText, styles.soundSelection, { fontFamily }]}>
-            Current: {customSoundName ? customSoundName : 'System default'}
-          </Text>
-
-          <View style={styles.inlineActions}>
-            <Pressable onPress={() => void importCustomNotificationSound()} style={styles.secondaryAction}>
-              <Text style={[styles.secondaryActionText, { fontFamily }]}>Import .mp3</Text>
-            </Pressable>
-
-            {customSoundUri ? (
-              <Pressable onPress={previewCustomSound} style={styles.primaryAction}>
-                <Text style={[styles.primaryActionText, { fontFamily: fontWeightFamily(fontFamily, 'semiBold') }]}>Preview</Text>
-              </Pressable>
-            ) : (
-              <Pressable style={[styles.primaryAction, styles.primaryActionDisabled]}>
-                <Text
-                  style={[
-                    styles.primaryActionText,
-                    styles.primaryActionDisabledText,
-                    { fontFamily: fontWeightFamily(fontFamily, 'semiBold') },
-                  ]}
-                >
-                  Preview
+                <Text style={[styles.lockedFeatureTitle, { fontFamily: fontWeightFamily(fontFamily, 'semiBold') }]}>
+                  Basic reminders are active.
+                </Text>
+                <Text style={[styles.lockedFeatureBody, { fontFamily }]}>
+                  Pro unlocks reminder sequences and overdue escalation so tasks do not drift.
+                </Text>
+                <Text style={[styles.lockedFeatureCta, { fontFamily: fontWeightFamily(fontFamily, 'semiBold') }]}>
+                  Start 7-day Pro trial
                 </Text>
               </Pressable>
-            )}
-          </View>
-
-          {customSoundUri ? (
-            <Pressable onPress={useDefaultNotificationSound} style={styles.linkAction}>
-              <Text style={[styles.linkActionText, { fontFamily }]}>Use system default instead</Text>
-            </Pressable>
+              <Text style={[styles.toggleDescription, { fontFamily }]}>
+                Free sends one reminder per check-in time.
+              </Text>
+            </>
+          ) : (
+            <>
+              <View style={styles.reminderConfigRow}>
+                <TutorialAnchor id="settings-reminder-count-input">
+                  <View style={styles.reminderConfigField}>
+                  <Text style={[styles.toggleDescription, { fontFamily }]}>Reminders per check-in</Text>
+                  <TextInput
+                    value={dailyReminderCountDraft}
+                    onChangeText={(value) => {
+                      const normalized = value.replace(/[^0-9]/g, '').slice(0, 2);
+                      setDailyReminderCountDraft(normalized);
+                      tutorial.recordStepAction('daily_reminders_count', {
+                        reminderCount: sanitizeNumber(normalized, MAX_DAILY_CHECKIN_REMINDER_COUNT),
+                      });
+                    }}
+                    keyboardType="number-pad"
+                    maxLength={2}
+                    style={[styles.timeInput, styles.reminderConfigInput, { fontFamily }]}
+                    placeholder="6"
+                    placeholderTextColor={colors.textSecondary}
+                  />
+                  </View>
+                </TutorialAnchor>
+                <TutorialAnchor id="settings-reminder-interval-input">
+                  <View style={styles.reminderConfigField}>
+                  <Text style={[styles.toggleDescription, { fontFamily }]}>Frequency (minutes)</Text>
+                  <TextInput
+                    value={dailyReminderIntervalDraft}
+                    onChangeText={(value) => {
+                      const normalized = value.replace(/[^0-9]/g, '').slice(0, 3);
+                      setDailyReminderIntervalDraft(normalized);
+                      tutorial.recordStepAction('daily_reminders_interval', {
+                        reminderIntervalMinutes: sanitizeNumber(normalized, MAX_DAILY_CHECKIN_REMINDER_INTERVAL_MINUTES),
+                      });
+                    }}
+                    keyboardType="number-pad"
+                    maxLength={3}
+                    style={[styles.timeInput, styles.reminderConfigInput, { fontFamily }]}
+                    placeholder="10"
+                    placeholderTextColor={colors.textSecondary}
+                  />
+                  </View>
+                </TutorialAnchor>
+              </View>
+              <Text style={[styles.toggleDescription, { fontFamily }]}>
+                {`Each daily check-in time sends ${sanitizeNumber(dailyReminderCountDraft, MAX_DAILY_CHECKIN_REMINDER_COUNT)} reminders every ${sanitizeNumber(dailyReminderIntervalDraft, MAX_DAILY_CHECKIN_REMINDER_INTERVAL_MINUTES)} minutes.`}
+              </Text>
+            </>
+          )}
+          {checkinTimesError ? (
+            <Text style={[styles.limitErrorText, { fontFamily }]}>{checkinTimesError}</Text>
           ) : null}
 
-          <Text style={[styles.helperText, { fontFamily }]}>
-            Interval: every {REMINDER_INTERVAL_MINUTES} minutes
-          </Text>
-          <Text style={[styles.helperText, { fontFamily }]}>Max reminders: {MAX_REMINDERS} total per check-in</Text>
+          <View style={styles.inlineActions}>
+            <Pressable onPress={handleAddCheckinTime} style={styles.secondaryAction}>
+              <Text style={[styles.secondaryActionText, { fontFamily }]}>Add time</Text>
+            </Pressable>
+            <TutorialAnchor id="settings-save-schedule">
+              <Pressable
+                onPress={() => {
+                  tutorial.recordStepAction('daily_reminders_save');
+                  saveCheckinTimes();
+                }}
+                style={styles.primaryAction}
+              >
+                <Text style={[styles.primaryActionText, { fontFamily: fontWeightFamily(fontFamily, 'semiBold') }]}>
+                  Save schedule
+                </Text>
+              </Pressable>
+            </TutorialAnchor>
+          </View>
+            </View>
+          </TutorialAnchor>
         </View>
 
         <View style={styles.sectionCard}>
-          <Text style={[styles.sectionTitle, { fontFamily: fontWeightFamily(fontFamily, 'semiBold') }]}>Danger zone</Text>
-          <Pressable
-            onPress={() => {
-              Alert.alert('Reset all data', 'This removes all logs and settings. Continue?', [
-                { text: 'Cancel', style: 'cancel' },
-                {
-                  text: 'Reset',
-                  style: 'destructive',
-                  onPress: () => {
-                    void (async () => {
-                      await cancelAllScheduledReminders();
-                      await resetAllData();
-                    })();
-                  },
-                },
-              ]);
-            }}
-            style={styles.dangerButton}
-          >
-            <Text style={[styles.dangerButtonText, { fontFamily: fontWeightFamily(fontFamily, 'semiBold') }]}>Reset data</Text>
-          </Pressable>
+          <View style={styles.sectionHeaderRow}>
+            <Text style={[styles.sectionTitle, { fontFamily: fontWeightFamily(fontFamily, 'semiBold') }]}>Daily tasks</Text>
+            <Pressable onPress={() => setModalState({ mode: 'create-daily' })} style={styles.primaryActionInline}>
+              <Text style={[styles.primaryActionText, { fontFamily: fontWeightFamily(fontFamily, 'semiBold') }]}>Add daily</Text>
+            </Pressable>
+          </View>
+          {state.dailyTasks.map((task) =>
+            renderTaskRow(
+              task,
+              () => setModalState({ mode: 'edit-daily', taskId: task.id })
+            )
+          )}
         </View>
+
       </ScrollView>
+
+      <DeleteConfirmationModal
+        visible={pendingReminderDeleteIndex !== null}
+        title="Delete reminder time?"
+        message={`"${pendingReminderDeleteLabel}" will be removed.`}
+        fontFamily={fontFamily}
+        onCancel={closeReminderDeleteConfirmation}
+        onConfirm={confirmReminderDeleteFromModal}
+      />
+
+      <FieldEditorModal
+        visible={modalState !== null && !!taskDraft}
+        title={
+          modalState?.mode === 'create-daily'
+            ? 'Add daily task'
+            : 'Edit daily task'
+        }
+        mode="task"
+        fontFamily={fontFamily}
+        taskValue={taskDraft}
+        smartRemindersLocked={isSmartRemindersLocked}
+        onPressSmartRemindersUpgrade={() => promptUpgradeForFeature('smart_reminders', 'settings_daily_task_editor')}
+        onSaveTask={onSaveTask}
+        onClose={() => setModalState(null)}
+      />
     </SafeAreaView>
   );
 }
 
-const styles = StyleSheet.create({
-  safeArea: {
-    flex: 1,
-    backgroundColor: colors.background,
-  },
-  content: {
-    paddingHorizontal: spacing.md,
-    paddingBottom: spacing.xl,
-  },
-  header: {
-    marginTop: spacing.sm,
-    fontSize: 34,
-    color: colors.textPrimary,
-    marginBottom: spacing.md,
-  },
-  sectionCard: {
-    backgroundColor: colors.surface,
-    borderRadius: radii.card,
-    padding: spacing.md,
-    marginBottom: spacing.md,
-    borderWidth: 1.6,
-    borderColor: colors.border,
-    shadowColor: colors.shadow,
-    shadowOffset: { width: 0, height: 0 },
-    shadowOpacity: 0.1,
-    shadowRadius: 8,
-    elevation: 0,
-  },
-  sectionTitle: {
-    fontSize: 18,
-    color: colors.textPrimary,
-    marginBottom: spacing.sm,
-  },
-  centeredTitle: {
-    alignSelf: 'center',
-  },
-  timeRow: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    marginBottom: spacing.sm,
-  },
-  centeredTimeRow: {
-    justifyContent: 'center',
-  },
-  timeInput: {
-    width: 54,
-    backgroundColor: colors.surfaceSoft,
-    borderRadius: radii.input,
-    borderWidth: 1,
-    borderColor: colors.border,
-    textAlign: 'center',
-    color: colors.textPrimary,
-    fontSize: 16,
-    paddingVertical: 8,
-  },
-  taskInput: {
-    flex: 1,
-    backgroundColor: colors.surfaceSoft,
-    borderRadius: radii.input,
-    borderWidth: 1,
-    borderColor: colors.border,
-    color: colors.textPrimary,
-    fontSize: 16,
-    paddingVertical: 8,
-    paddingHorizontal: spacing.sm,
-  },
-  timeSeparator: {
-    marginHorizontal: 8,
-    color: colors.textPrimary,
-    fontSize: 20,
-  },
-  removeTimeButton: {
-    marginLeft: spacing.md,
-    backgroundColor: '#FBEDEC',
-    borderRadius: radii.input,
-    paddingHorizontal: spacing.sm,
-    paddingVertical: 8,
-  },
-  removeTimeButtonText: {
-    color: colors.danger,
-    fontSize: 13,
-  },
-  inlineActions: {
-    marginTop: spacing.sm,
-    flexDirection: 'row',
-    gap: spacing.sm,
-  },
-  secondaryAction: {
-    flex: 1,
-    borderRadius: radii.input,
-    borderWidth: 1,
-    borderColor: colors.border,
-    paddingVertical: spacing.sm,
-    alignItems: 'center',
-  },
-  secondaryActionText: {
-    color: colors.textPrimary,
-    fontSize: 14,
-  },
-  primaryAction: {
-    flex: 1,
-    borderRadius: radii.input,
-    backgroundColor: colors.accent,
-    paddingVertical: spacing.sm,
-    alignItems: 'center',
-  },
-  primaryActionDisabled: {
-    backgroundColor: colors.surfaceSoft,
-    borderWidth: 1,
-    borderColor: colors.border,
-  },
-  primaryActionSaved: {
-    backgroundColor: colors.accentSoft,
-    borderWidth: 1,
-    borderColor: colors.accent,
-  },
-  primaryActionText: {
-    color: '#FFFFFF',
-    fontSize: 14,
-  },
-  primaryActionLabelWrap: {
-    position: 'relative',
-    width: '100%',
-    height: 20,
-    overflow: 'hidden',
-    justifyContent: 'center',
-  },
-  primaryActionAnimatedLabel: {
-    position: 'absolute',
-    left: 0,
-    right: 0,
-    textAlign: 'center',
-  },
-  primaryActionSavedText: {
-    color: colors.accent,
-  },
-  primaryActionDisabledText: {
-    color: colors.textSecondary,
-  },
-  helperText: {
-    marginTop: spacing.sm,
-    color: colors.textSecondary,
-    fontSize: 14,
-  },
-  soundSelection: {
-    color: colors.textPrimary,
-  },
-  linkAction: {
-    marginTop: spacing.sm,
-    alignSelf: 'flex-start',
-  },
-  linkActionText: {
-    color: colors.accent,
-    fontSize: 14,
-  },
-  dangerButton: {
-    marginTop: spacing.sm,
-    backgroundColor: colors.danger,
-    borderRadius: radii.input,
-    paddingVertical: spacing.sm,
-    alignItems: 'center',
-  },
-  dangerButtonText: {
-    color: '#FFFFFF',
-    fontSize: 14,
-  },
-});
+function createStyles(colors: ThemeColors) {
+  return StyleSheet.create({
+    safeArea: {
+      flex: 1,
+      backgroundColor: colors.background,
+    },
+    content: {
+      paddingHorizontal: spacing.md,
+      paddingBottom: spacing.xl,
+    },
+    headerRow: {
+      marginTop: spacing.sm,
+      marginBottom: spacing.md,
+      flexDirection: 'row',
+      alignItems: 'center',
+    },
+    backButton: {
+      width: 36,
+      height: 36,
+      borderRadius: 18,
+      alignItems: 'center',
+      justifyContent: 'center',
+    },
+    headerSpacer: {
+      width: 36,
+      height: 36,
+    },
+    header: {
+      flex: 1,
+      fontSize: 40,
+      color: colors.textPrimary,
+      textAlign: 'center',
+    },
+    sectionCard: {
+      marginBottom: spacing.lg,
+    },
+    sectionTitleBlock: {
+      marginBottom: 0,
+    },
+    sectionCardBoxed: {
+      backgroundColor: colors.surface,
+      borderRadius: radii.card,
+      borderWidth: 1.2,
+      borderColor: colors.border,
+      padding: spacing.md,
+    },
+    sectionHeaderRow: {
+      flexDirection: 'row',
+      justifyContent: 'space-between',
+      alignItems: 'center',
+      marginBottom: spacing.sm,
+      gap: spacing.sm,
+    },
+    sectionTitle: {
+      fontSize: 18,
+      color: colors.textPrimary,
+    },
+    sectionTitleOutside: {
+      marginBottom: spacing.xs,
+    },
+    toggleRow: {
+      flexDirection: 'row',
+      justifyContent: 'space-between',
+      alignItems: 'center',
+      gap: spacing.sm,
+      paddingVertical: 4,
+    },
+    toggleRowDisabled: {
+      opacity: 0.55,
+    },
+    customizeToggleButton: {
+      flexDirection: 'row',
+      alignItems: 'center',
+      justifyContent: 'space-between',
+      gap: spacing.sm,
+    },
+    customizeGroupTitle: {
+      color: colors.textPrimary,
+      fontSize: 14,
+      marginBottom: spacing.xs,
+    },
+    customizeSectionRow: {
+      flexDirection: 'row',
+      alignItems: 'center',
+      justifyContent: 'space-between',
+      gap: spacing.sm,
+      paddingVertical: 6,
+    },
+    customizeSectionTextWrap: {
+      flex: 1,
+      minWidth: 0,
+    },
+    customizeSectionLabel: {
+      color: colors.textPrimary,
+      fontSize: 14,
+      flexShrink: 1,
+    },
+    customizeSectionMeta: {
+      marginTop: 2,
+      color: colors.textSecondary,
+      fontSize: 11,
+    },
+    customizeRowActions: {
+      flexDirection: 'row',
+      alignItems: 'center',
+      gap: spacing.sm,
+    },
+    customizeMoveButtons: {
+      flexDirection: 'row',
+      alignItems: 'center',
+      gap: 6,
+    },
+    customizeMoveButton: {
+      width: 30,
+      height: 30,
+      borderRadius: 15,
+      borderWidth: 1,
+      borderColor: colors.border,
+      backgroundColor: colors.surfaceSoft,
+      alignItems: 'center',
+      justifyContent: 'center',
+    },
+    customizeMovePlaceholder: {
+      width: 30,
+      height: 30,
+    },
+    toggleLabelWrap: {
+      flex: 1,
+    },
+    toggleLabel: {
+      color: colors.textPrimary,
+      fontSize: 15,
+    },
+    toggleDescription: {
+      marginTop: 2,
+      color: colors.textSecondary,
+      fontSize: 12,
+    },
+    apiDivider: {
+      marginVertical: spacing.sm,
+      height: 1,
+      backgroundColor: colors.border,
+    },
+    authInput: {
+      marginTop: spacing.sm,
+      borderWidth: 1,
+      borderColor: colors.border,
+      borderRadius: radii.input,
+      backgroundColor: colors.surfaceSoft,
+      color: colors.textPrimary,
+      fontSize: 14,
+      paddingHorizontal: spacing.sm,
+      paddingVertical: 10,
+    },
+    dangerAction: {
+      marginTop: spacing.sm,
+      borderRadius: radii.input,
+      borderWidth: 1,
+      borderColor: colors.danger,
+      backgroundColor: colors.dangerSoft,
+      paddingVertical: spacing.sm,
+      alignItems: 'center',
+    },
+    dangerActionText: {
+      color: colors.danger,
+      fontSize: 14,
+    },
+    passwordFormWrap: {
+      marginTop: spacing.sm,
+      gap: spacing.sm,
+    },
+    timeRow: {
+      flexDirection: 'row',
+      alignItems: 'center',
+      alignSelf: 'center',
+      marginBottom: spacing.sm,
+    },
+    reminderConfigRow: {
+      flexDirection: 'row',
+      justifyContent: 'center',
+      gap: spacing.sm,
+      marginBottom: spacing.xs,
+    },
+    reminderConfigField: {
+      flex: 1,
+      gap: 4,
+      maxWidth: 150,
+    },
+    lockedFeatureCard: {
+      borderWidth: 1,
+      borderColor: colors.border,
+      borderRadius: radii.input,
+      backgroundColor: colors.surfaceSoft,
+      paddingHorizontal: spacing.sm,
+      paddingVertical: spacing.sm,
+      gap: 4,
+      marginBottom: spacing.xs,
+    },
+    lockedFeatureTitle: {
+      color: colors.textPrimary,
+      fontSize: 13,
+    },
+    lockedFeatureBody: {
+      color: colors.textSecondary,
+      fontSize: 12,
+      lineHeight: 16,
+    },
+    lockedFeatureCta: {
+      color: colors.accent,
+      fontSize: 12,
+      marginTop: 2,
+    },
+    timeInput: {
+      width: 54,
+      backgroundColor: colors.surfaceSoft,
+      borderRadius: radii.input,
+      borderWidth: 1,
+      borderColor: colors.border,
+      textAlign: 'center',
+      color: colors.textPrimary,
+      fontSize: 16,
+      paddingVertical: 8,
+    },
+    reminderConfigInput: {
+      width: '100%',
+      fontSize: 15,
+      paddingVertical: 6,
+    },
+    timeSeparator: {
+      marginHorizontal: 8,
+      color: colors.textPrimary,
+      fontSize: 20,
+    },
+    removeTimeButton: {
+      marginLeft: spacing.md,
+      backgroundColor: colors.dangerSoft,
+      borderRadius: radii.input,
+      paddingHorizontal: spacing.sm,
+      paddingVertical: 8,
+    },
+    removeTimeButtonText: {
+      color: colors.danger,
+      fontSize: 13,
+    },
+    taskRow: {
+      borderWidth: 1.2,
+      borderColor: colors.border,
+      borderRadius: radii.input,
+      paddingHorizontal: spacing.sm,
+      paddingVertical: spacing.sm,
+      marginTop: spacing.sm,
+      backgroundColor: colors.surface,
+    },
+    taskRowCompactTop: {
+      marginTop: 0,
+    },
+    taskRowTextWrap: {
+      marginBottom: spacing.xs,
+    },
+    taskRowTitle: {
+      color: colors.textPrimary,
+      fontSize: 15,
+    },
+    taskRowMeta: {
+      color: colors.textSecondary,
+      fontSize: 12,
+      marginTop: 2,
+    },
+    taskRowActions: {
+      flexDirection: 'row',
+      gap: spacing.sm,
+    },
+    taskActionButton: {
+      paddingHorizontal: spacing.sm,
+      paddingVertical: 6,
+      borderWidth: 1,
+      borderColor: colors.border,
+      borderRadius: radii.input,
+      backgroundColor: colors.surfaceSoft,
+    },
+    taskActionButtonText: {
+      color: colors.textPrimary,
+      fontSize: 12,
+    },
+    inlineActions: {
+      marginTop: spacing.sm,
+      flexDirection: 'row',
+      gap: spacing.sm,
+    },
+    secondaryAction: {
+      flex: 1,
+      borderRadius: radii.input,
+      borderWidth: 1,
+      borderColor: colors.border,
+      paddingVertical: spacing.sm,
+      alignItems: 'center',
+    },
+    secondaryActionText: {
+      color: colors.textPrimary,
+      fontSize: 14,
+    },
+    primaryActionInline: {
+      borderRadius: radii.input,
+      backgroundColor: colors.accent,
+      paddingVertical: 8,
+      paddingHorizontal: spacing.sm,
+      alignItems: 'center',
+    },
+    primaryAction: {
+      flex: 1,
+      borderRadius: radii.input,
+      backgroundColor: colors.accent,
+      paddingVertical: spacing.sm,
+      alignItems: 'center',
+    },
+    primaryActionText: {
+      color: colors.textOnAccent,
+      fontSize: 14,
+    },
+    limitErrorText: {
+      marginTop: spacing.xs,
+      color: colors.danger,
+      fontSize: 12,
+      lineHeight: 16,
+    },
+  });
+}

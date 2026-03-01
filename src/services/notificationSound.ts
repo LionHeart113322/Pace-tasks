@@ -1,10 +1,31 @@
-import { Audio, type AVPlaybackStatus } from 'expo-av';
-import * as FileSystem from 'expo-file-system/legacy';
+import { Platform } from 'react-native';
 
-const CUSTOM_SOUND_DIRECTORY = `${FileSystem.documentDirectory ?? ''}notification-sounds`;
-const CUSTOM_SOUND_URI = `${CUSTOM_SOUND_DIRECTORY}/custom-notification.mp3`;
+type ExpoAvModule = typeof import('expo-av');
+type SoundLike = {
+  unloadAsync: () => Promise<unknown>;
+  setOnPlaybackStatusUpdate: (callback: (status: unknown) => void) => void;
+};
 
-let activeSound: Audio.Sound | null = null;
+let activeSound: SoundLike | null = null;
+let cachedExpoAvModule: ExpoAvModule | null | undefined;
+
+function getExpoAvModule(): ExpoAvModule | null {
+  if (Platform.OS === 'web') {
+    return null;
+  }
+
+  if (cachedExpoAvModule !== undefined) {
+    return cachedExpoAvModule;
+  }
+
+  try {
+    cachedExpoAvModule = require('expo-av') as ExpoAvModule;
+  } catch {
+    cachedExpoAvModule = null;
+  }
+
+  return cachedExpoAvModule;
+}
 
 async function unloadActiveSound(): Promise<void> {
   if (!activeSound) {
@@ -21,45 +42,20 @@ async function unloadActiveSound(): Promise<void> {
   }
 }
 
-export async function persistCustomNotificationSound(sourceUri: string): Promise<string> {
-  if (!FileSystem.documentDirectory) {
-    return sourceUri;
-  }
-
-  await FileSystem.makeDirectoryAsync(CUSTOM_SOUND_DIRECTORY, { intermediates: true });
-  await FileSystem.deleteAsync(CUSTOM_SOUND_URI, { idempotent: true });
-  await FileSystem.copyAsync({
-    from: sourceUri,
-    to: CUSTOM_SOUND_URI,
-  });
-
-  return CUSTOM_SOUND_URI;
-}
-
-export async function removePersistedNotificationSound(soundUri: string | undefined): Promise<void> {
-  if (!soundUri || !FileSystem.documentDirectory) {
-    return;
-  }
-
-  if (!soundUri.startsWith(FileSystem.documentDirectory)) {
-    return;
-  }
-
-  try {
-    await FileSystem.deleteAsync(soundUri, { idempotent: true });
-  } catch {
-    // The file may have already been removed or be inaccessible.
-  }
-}
-
 export async function playNotificationSoundFromUri(soundUri: string): Promise<boolean> {
+  const expoAv = getExpoAvModule();
+  if (!expoAv) {
+    return false;
+  }
+
   try {
     await unloadActiveSound();
-    const { sound } = await Audio.Sound.createAsync({ uri: soundUri }, { shouldPlay: true });
+    const { sound } = await expoAv.Audio.Sound.createAsync({ uri: soundUri }, { shouldPlay: true });
 
-    activeSound = sound;
-    sound.setOnPlaybackStatusUpdate((status: AVPlaybackStatus) => {
-      if (!status.isLoaded || !status.didJustFinish) {
+    activeSound = sound as SoundLike;
+    activeSound.setOnPlaybackStatusUpdate((status) => {
+      const playbackStatus = status as { isLoaded?: boolean; didJustFinish?: boolean };
+      if (!playbackStatus.isLoaded || !playbackStatus.didJustFinish) {
         return;
       }
 

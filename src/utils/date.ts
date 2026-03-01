@@ -7,7 +7,25 @@ export function toDateISO(date: Date): string {
   return `${year}-${month}-${day}`;
 }
 
+export function isValidDateISO(dateISO: string): boolean {
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(dateISO)) {
+    return false;
+  }
+
+  const candidate = new Date(`${dateISO}T00:00:00.000Z`);
+  if (Number.isNaN(candidate.getTime())) {
+    return false;
+  }
+
+  return candidate.toISOString().slice(0, 10) === dateISO;
+}
+
 export function parseDateISO(dateISO: string): Date {
+  if (!isValidDateISO(dateISO)) {
+    const now = new Date();
+    return new Date(now.getFullYear(), now.getMonth(), now.getDate(), 0, 0, 0, 0);
+  }
+
   const [year, month, day] = dateISO.split('-').map(Number);
   return new Date(year, month - 1, day, 0, 0, 0, 0);
 }
@@ -41,7 +59,6 @@ export function formatDateLong(date: Date): string {
   return new Intl.DateTimeFormat('en-US', {
     month: 'long',
     day: 'numeric',
-    year: 'numeric',
   }).format(date);
 }
 
@@ -50,7 +67,6 @@ export function formatDateShort(dateISO: string): string {
   return new Intl.DateTimeFormat('en-US', {
     month: 'short',
     day: 'numeric',
-    year: 'numeric',
   }).format(date);
 }
 

@@ -2,6 +2,7 @@
   "expo": {
     "name": "checkin-mvp",
     "slug": "checkin-mvp",
+    "scheme": "checkinmvp",
     "version": "1.0.0",
     "orientation": "portrait",
     "icon": "./assets/icon.png",
@@ -29,7 +30,15 @@
     },
     "plugins": [
       "expo-font",
-      "expo-notifications"
+      "expo-notifications",
+      "./plugins/withAndroidSupportExclusions",
+      [
+        "@react-native-voice/voice",
+        {
+          "microphonePermission": "Allow $(PRODUCT_NAME) to use your microphone for voice task commands.",
+          "speechRecognitionPermission": "Allow $(PRODUCT_NAME) to convert speech to text for voice task commands."
+        }
+      ]
     ],
     "extra": {
       "eas": {
