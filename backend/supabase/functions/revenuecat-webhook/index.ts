@@ -1,11 +1,6 @@
 import { serve } from 'https://deno.land/std@0.224.0/http/server.ts';
 import { createClient } from 'https://esm.sh/@supabase/supabase-js@2.57.4';
-
-const corsHeaders = {
-  'Access-Control-Allow-Origin': '*',
-  'Access-Control-Allow-Headers': 'authorization, x-client-info, apikey, content-type',
-  'Access-Control-Allow-Methods': 'POST, OPTIONS',
-};
+import { createCorsPolicy } from '../_shared/cors.ts';
 
 const entitlementGraceMs = toPositiveInt(Deno.env.get('ENTITLEMENT_GRACE_MS'), 30 * 60 * 1000);
 
@@ -39,6 +34,11 @@ type ExistingEntitlementRow = {
 function cleanText(value: unknown): string {
   return typeof value === 'string' ? value.trim() : '';
 }
+
+const corsPolicy = createCorsPolicy({
+  allowedOriginsEnv: cleanText(Deno.env.get('CORS_ORIGINS')),
+  allowedMethods: ['POST', 'OPTIONS'],
+});
 
 function toPositiveInt(value: unknown, fallback: number): number {
   const parsed = Number(value);
@@ -132,23 +132,33 @@ function mapRevenueCatEventToEntitlement(event: RevenueCatEvent): EntitlementUpd
   return null;
 }
 
-function jsonResponse(status: number, payload: Record<string, unknown>): Response {
+function jsonResponse(status: number, payload: Record<string, unknown>, origin: string | null): Response {
   return new Response(JSON.stringify(payload), {
     status,
     headers: {
-      ...corsHeaders,
+      ...corsPolicy.buildHeaders(origin),
       'Content-Type': 'application/json',
     },
   });
 }
 
 serve(async (request: Request) => {
+  const origin = request.headers.get('origin');
+  const respond = (status: number, payload: Record<string, unknown>) =>
+    jsonResponse(status, payload, origin);
+
   if (request.method === 'OPTIONS') {
-    return new Response('ok', { headers: corsHeaders });
+    return corsPolicy.preflightResponse(origin);
+  }
+  if (corsPolicy.isMisconfigured) {
+    return respond(500, { error: 'Invalid CORS configuration.' });
+  }
+  if (!corsPolicy.isOriginAllowed(origin)) {
+    return respond(403, { error: 'Origin not allowed by CORS policy.' });
   }
 
   if (request.method !== 'POST') {
-    return jsonResponse(405, {
+    return respond(405, {
       error: 'Method not allowed.',
     });
   }
@@ -156,21 +166,21 @@ serve(async (request: Request) => {
   const supabaseUrl = cleanText(Deno.env.get('SUPABASE_URL'));
   const supabaseServiceRoleKey = cleanText(Deno.env.get('SUPABASE_SERVICE_ROLE_KEY'));
   if (!supabaseUrl || !supabaseServiceRoleKey) {
-    return jsonResponse(500, {
+    return respond(500, {
       error: 'Supabase service credentials are not configured.',
     });
   }
 
   const expectedAuthorizationHeader = cleanText(Deno.env.get('REVENUECAT_WEBHOOK_AUTH_HEADER'));
   if (!expectedAuthorizationHeader) {
-    return jsonResponse(500, {
+    return respond(500, {
       error: 'REVENUECAT_WEBHOOK_AUTH_HEADER is not configured.',
     });
   }
 
   const receivedAuthorizationHeader = cleanText(request.headers.get('authorization'));
   if (receivedAuthorizationHeader !== expectedAuthorizationHeader) {
-    return jsonResponse(401, {
+    return respond(401, {
       error: 'Invalid webhook authorization header.',
     });
   }
@@ -179,7 +189,7 @@ serve(async (request: Request) => {
   try {
     payload = (await request.json()) as RevenueCatWebhookPayload;
   } catch {
-    return jsonResponse(400, {
+    return respond(400, {
       error: 'Request body must be valid JSON.',
     });
   }
@@ -187,21 +197,21 @@ serve(async (request: Request) => {
   const event = payload.event ?? {};
   const eventId = cleanText(event.id);
   if (!eventId) {
-    return jsonResponse(400, {
+    return respond(400, {
       error: 'Webhook event id is required.',
     });
   }
 
   const eventTimestampMs = toPositiveInt64(event.event_timestamp_ms);
   if (!eventTimestampMs) {
-    return jsonResponse(400, {
+    return respond(400, {
       error: 'Webhook event timestamp is required.',
     });
   }
 
   const appUserId = cleanText(event.app_user_id);
   if (!appUserId) {
-    return jsonResponse(202, {
+    return respond(202, {
       ok: true,
       ignored: true,
       reason: 'missing-app-user-id',
@@ -209,7 +219,7 @@ serve(async (request: Request) => {
   }
 
   if (!isUUID(appUserId)) {
-    return jsonResponse(202, {
+    return respond(202, {
       ok: true,
       ignored: true,
       reason: 'app-user-id-is-not-supabase-uuid',
@@ -218,7 +228,7 @@ serve(async (request: Request) => {
 
   const mapped = mapRevenueCatEventToEntitlement(event);
   if (!mapped) {
-    return jsonResponse(202, {
+    return respond(202, {
       ok: true,
       ignored: true,
       reason: 'event-type-not-mapped',
@@ -239,7 +249,7 @@ serve(async (request: Request) => {
     .maybeSingle<ExistingEntitlementRow>();
 
   if (existingError) {
-    return jsonResponse(500, {
+    return respond(500, {
       error: 'Could not read existing entitlement row.',
     });
   }
@@ -248,7 +258,7 @@ serve(async (request: Request) => {
   const lastWebhookEventTimestampMs = toPositiveInt64(existing?.last_webhook_event_timestamp_ms) ?? 0;
 
   if (eventTimestampMs < lastWebhookEventTimestampMs) {
-    return jsonResponse(202, {
+    return respond(202, {
       ok: true,
       ignored: true,
       reason: 'stale-event',
@@ -258,7 +268,7 @@ serve(async (request: Request) => {
   }
 
   if (eventTimestampMs === lastWebhookEventTimestampMs && eventId === lastWebhookEventId) {
-    return jsonResponse(200, {
+    return respond(200, {
       ok: true,
       duplicate: true,
       reason: 'event-already-applied',
@@ -276,7 +286,7 @@ serve(async (request: Request) => {
 
   const eventInsertErrorCode = cleanText((eventInsertError as { code?: unknown } | null)?.code);
   if (eventInsertErrorCode === '23505') {
-    return jsonResponse(200, {
+    return respond(200, {
       ok: true,
       duplicate: true,
       reason: 'event-idempotent',
@@ -285,7 +295,7 @@ serve(async (request: Request) => {
   }
 
   if (eventInsertError) {
-    return jsonResponse(500, {
+    return respond(500, {
       error: 'Could not persist webhook event.',
     });
   }
@@ -307,12 +317,12 @@ serve(async (request: Request) => {
   });
 
   if (upsertError) {
-    return jsonResponse(500, {
+    return respond(500, {
       error: 'Could not update account entitlements.',
     });
   }
 
-  return jsonResponse(200, {
+  return respond(200, {
     ok: true,
     userId: appUserId,
     planStatus: mapped.planStatus,

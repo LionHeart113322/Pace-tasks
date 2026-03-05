@@ -1,11 +1,6 @@
 import { serve } from 'https://deno.land/std@0.224.0/http/server.ts';
 import { createClient } from 'https://esm.sh/@supabase/supabase-js@2.57.4';
-
-const corsHeaders = {
-  'Access-Control-Allow-Origin': '*',
-  'Access-Control-Allow-Headers': 'authorization, x-client-info, apikey, content-type',
-  'Access-Control-Allow-Methods': 'POST, OPTIONS',
-};
+import { createCorsPolicy } from '../_shared/cors.ts';
 
 const hfApiKey = cleanText(Deno.env.get('HF_API_KEY'));
 const hintModel = cleanText(Deno.env.get('HF_MODEL_HINT')) || 'openai/gpt-oss-120b:fireworks-ai';
@@ -26,6 +21,10 @@ const maxVoiceTaskCandidates = toPositiveInt(Deno.env.get('MAX_VOICE_TASK_CANDID
 
 const requireAuthForAi = Deno.env.get('REQUIRE_AUTH_FOR_AI') !== 'false';
 const allowAnonymousAi = Deno.env.get('ALLOW_ANON_AI') === 'true';
+const allowAiWithoutEntitlement = Deno.env.get('ALLOW_AI_WITHOUT_ENTITLEMENT') === 'true';
+const deploymentEnvironment = cleanText(Deno.env.get('ENVIRONMENT') || Deno.env.get('NODE_ENV')).toLowerCase();
+const isProduction = deploymentEnvironment === 'production';
+const hasInsecureAuthPolicy = !requireAuthForAi || allowAnonymousAi || allowAiWithoutEntitlement;
 const supabaseUrl = cleanText(Deno.env.get('SUPABASE_URL'));
 const supabaseAnonKey = cleanText(Deno.env.get('SUPABASE_ANON_KEY'));
 const supabaseServiceRoleKey = cleanText(Deno.env.get('SUPABASE_SERVICE_ROLE_KEY'));
@@ -33,6 +32,17 @@ const entitlementGraceMs = toPositiveInt(Deno.env.get('ENTITLEMENT_GRACE_MS'), 3
 const revenueCatApiBase = cleanText(Deno.env.get('REVENUECAT_API_BASE')) || 'https://api.revenuecat.com/v1';
 const revenueCatSecretApiKey = cleanText(Deno.env.get('REVENUECAT_SECRET_API_KEY'));
 const revenueCatEntitlementId = cleanText(Deno.env.get('RC_ENTITLEMENT_ID')) || 'pro';
+// Convert a monthly USD budget into tokens using the most expensive side of token pricing.
+const aiMonthlyBudgetUsd = toPositiveNumber(Deno.env.get('AI_MONTHLY_BUDGET_USD'), 2);
+const aiModelInputUsdPerMillion = toPositiveNumber(Deno.env.get('AI_MODEL_INPUT_USD_PER_MILLION'), 0.15);
+const aiModelOutputUsdPerMillion = toPositiveNumber(Deno.env.get('AI_MODEL_OUTPUT_USD_PER_MILLION'), 0.6);
+const aiMonthlyTokenReasonableCap = toPositiveInt(Deno.env.get('AI_MONTHLY_TOKEN_REASONABLE_CAP'), 3_000_000);
+const aiMonthlyTokenLimitOverride = toOptionalPositiveInt(Deno.env.get('AI_MONTHLY_TOKEN_LIMIT'));
+const aiMonthlyTokenLimit = resolveAiMonthlyTokenLimit();
+const corsPolicy = createCorsPolicy({
+  allowedOriginsEnv: cleanText(Deno.env.get('CORS_ORIGINS')),
+  allowedMethods: ['POST', 'OPTIONS'],
+});
 
 function cleanText(value: unknown): string {
   return typeof value === 'string' ? value.trim() : '';
@@ -44,6 +54,32 @@ function toPositiveInt(value: unknown, fallback: number): number {
     return fallback;
   }
   return Math.floor(parsed);
+}
+
+function toPositiveNumber(value: unknown, fallback: number): number {
+  const parsed = Number(value);
+  if (!Number.isFinite(parsed) || parsed <= 0) {
+    return fallback;
+  }
+  return parsed;
+}
+
+function toOptionalPositiveInt(value: unknown): number | undefined {
+  const parsed = Number(value);
+  if (!Number.isFinite(parsed) || parsed <= 0) {
+    return undefined;
+  }
+  return Math.floor(parsed);
+}
+
+function resolveAiMonthlyTokenLimit(): number {
+  if (aiMonthlyTokenLimitOverride) {
+    return aiMonthlyTokenLimitOverride;
+  }
+
+  const mostExpensiveUsdPerMillion = Math.max(aiModelInputUsdPerMillion, aiModelOutputUsdPerMillion);
+  const calculatedLimit = Math.max(1, Math.floor((aiMonthlyBudgetUsd / mostExpensiveUsdPerMillion) * 1_000_000));
+  return Math.max(1, Math.min(calculatedLimit, aiMonthlyTokenReasonableCap));
 }
 
 function truncateText(value: unknown, maxLength: number): string {
@@ -193,6 +229,50 @@ function firstSentences(value: string, maxSentences: number): string {
   return parts.slice(0, maxSentences).join(' ').trim();
 }
 
+function extractMessageContentText(value: unknown): string {
+  if (typeof value === 'string') {
+    return value;
+  }
+
+  if (Array.isArray(value)) {
+    const parts = value
+      .map((item) => {
+        if (typeof item === 'string') {
+          return item;
+        }
+        if (!item || typeof item !== 'object') {
+          return '';
+        }
+        const record = item as Record<string, unknown>;
+        if (typeof record.text === 'string') {
+          return record.text;
+        }
+        if (typeof record.content === 'string') {
+          return record.content;
+        }
+        return '';
+      })
+      .filter((part) => cleanText(part).length > 0);
+    return parts.join(' ');
+  }
+
+  if (value && typeof value === 'object') {
+    const record = value as Record<string, unknown>;
+    if (typeof record.text === 'string') {
+      return record.text;
+    }
+    if (typeof record.content === 'string') {
+      return record.content;
+    }
+  }
+
+  return '';
+}
+
+function extractAssistantContent(completion: any): string {
+  return extractMessageContentText(completion?.choices?.[0]?.message?.content);
+}
+
 function isSummaryRequest(value: string): boolean {
   const text = cleanText(value).toLowerCase();
   if (!text) {
@@ -305,7 +385,13 @@ async function callHfChatCompletion(payload: Record<string, unknown>): Promise<a
     });
 
     if (!response.ok) {
-      throw new Error(`Hugging Face request failed with status ${response.status}.`);
+      const errorText = await response.text().catch(() => '');
+      const details = truncateText(errorText, 320);
+      throw new Error(
+        details
+          ? `Hugging Face request failed with status ${response.status}: ${details}`
+          : `Hugging Face request failed with status ${response.status}.`
+      );
     }
 
     return await response.json();
@@ -334,6 +420,52 @@ type EntitlementRow = {
 function isJsonObject(value: unknown): value is Record<string, unknown> {
   return Boolean(value) && typeof value === 'object' && !Array.isArray(value);
 }
+
+function toNonNegativeInt(value: unknown): number {
+  const parsed = Number(value);
+  if (!Number.isFinite(parsed) || parsed < 0) {
+    return 0;
+  }
+  return Math.floor(parsed);
+}
+
+function estimateTokensFromText(value: unknown): number {
+  const normalized = cleanText(value).replace(/\s+/g, ' ');
+  if (!normalized) {
+    return 0;
+  }
+  return Math.max(1, Math.ceil(normalized.length / 4));
+}
+
+function resolveCompletionTokenUsageTotal(completion: unknown, fallbackTextSegments: string[]): number {
+  if (isJsonObject(completion) && isJsonObject(completion.usage)) {
+    const usage = completion.usage;
+    const promptTokens = toNonNegativeInt(usage.prompt_tokens ?? usage.input_tokens ?? usage.promptTokens ?? usage.inputTokens);
+    const completionTokens = toNonNegativeInt(
+      usage.completion_tokens ?? usage.output_tokens ?? usage.completionTokens ?? usage.outputTokens
+    );
+    const totalTokens = toNonNegativeInt(usage.total_tokens ?? usage.totalTokens);
+    if (totalTokens > 0) {
+      return totalTokens;
+    }
+    if (promptTokens + completionTokens > 0) {
+      return promptTokens + completionTokens;
+    }
+  }
+
+  return fallbackTextSegments.reduce((sum, segment) => sum + estimateTokensFromText(segment), 0);
+}
+
+function currentUsageMonthISO(referenceDate = new Date()): string {
+  return new Date(Date.UTC(referenceDate.getUTCFullYear(), referenceDate.getUTCMonth(), 1))
+    .toISOString()
+    .slice(0, 10);
+}
+
+type AiMonthlyUsageRow = {
+  used_tokens?: number;
+  token_limit?: number;
+};
 
 function parseIsoTimestamp(value: unknown): string | undefined {
   if (typeof value !== 'string' || value.trim().length === 0) {
@@ -373,6 +505,88 @@ function createSupabaseServiceClient() {
       persistSession: false,
     },
   });
+}
+
+async function readAiMonthlyUsage(userId: string): Promise<{ usedTokens: number; tokenLimit: number } | null> {
+  const client = createSupabaseServiceClient();
+  if (!client) {
+    return null;
+  }
+
+  const usageMonth = currentUsageMonthISO();
+  const { data, error } = await client
+    .from('ai_monthly_usage')
+    .select('used_tokens, token_limit')
+    .eq('user_id', userId)
+    .eq('usage_month', usageMonth)
+    .maybeSingle<AiMonthlyUsageRow>();
+
+  if (error) {
+    console.error('[ai-assistant] ai-usage-read-failed', {
+      userId,
+      usageMonth,
+      errorClass: error.name ?? 'query_error',
+    });
+    return null;
+  }
+
+  return {
+    usedTokens: toNonNegativeInt(data?.used_tokens),
+    tokenLimit: toPositiveInt(data?.token_limit, aiMonthlyTokenLimit),
+  };
+}
+
+async function isAiMonthlyTokenLimitReached(userId: string): Promise<boolean> {
+  const usage = await readAiMonthlyUsage(userId);
+  if (!usage) {
+    return false;
+  }
+  return usage.usedTokens >= usage.tokenLimit;
+}
+
+async function incrementAiMonthlyUsage(userId: string, consumedTokens: number): Promise<void> {
+  if (consumedTokens <= 0) {
+    return;
+  }
+
+  const client = createSupabaseServiceClient();
+  if (!client) {
+    return;
+  }
+
+  const usageMonth = currentUsageMonthISO();
+  const { error } = await client.rpc('increment_ai_monthly_usage', {
+    p_user_id: userId,
+    p_usage_month: usageMonth,
+    p_tokens: consumedTokens,
+    p_token_limit: aiMonthlyTokenLimit,
+  });
+
+  if (error) {
+    console.error('[ai-assistant] ai-usage-increment-failed', {
+      userId,
+      usageMonth,
+      consumedTokens,
+      errorClass: error.name ?? 'rpc_error',
+    });
+  }
+}
+
+async function recordAiCompletionUsage(
+  authenticatedUserId: string | undefined,
+  completion: unknown,
+  fallbackTextSegments: string[]
+): Promise<void> {
+  if (!authenticatedUserId) {
+    return;
+  }
+
+  const consumedTokens = resolveCompletionTokenUsageTotal(completion, fallbackTextSegments);
+  if (consumedTokens <= 0) {
+    return;
+  }
+
+  await incrementAiMonthlyUsage(authenticatedUserId, consumedTokens);
 }
 
 async function resolveAuthenticatedUserId(token: string): Promise<string | null> {
@@ -517,11 +731,11 @@ async function reconcileEntitlementFromRevenueCat(userId: string): Promise<Entit
   return await readEntitlementRow(userId);
 }
 
-function jsonResponse(status: number, payload: Record<string, unknown>): Response {
+function jsonResponse(status: number, payload: Record<string, unknown>, origin: string | null): Response {
   return new Response(JSON.stringify(payload), {
     status,
     headers: {
-      ...corsHeaders,
+      ...corsPolicy.buildHeaders(origin),
       'Content-Type': 'application/json',
     },
   });
@@ -629,49 +843,71 @@ function scoreVoiceTaskTitleMatch(taskTitle: string, query: string): number {
   return Math.min(0.84, matches / queryTokens.length);
 }
 
-async function handleHint(body: Record<string, unknown>): Promise<Response> {
+async function handleHint(
+  body: Record<string, unknown>,
+  authenticatedUserId: string | undefined,
+  origin: string | null
+): Promise<Response> {
   const taskTitle = truncateText(body.taskTitle, maxTaskTitleLength);
   const taskType = parseTaskType(body.taskType);
   const taskDateISO = parseOptionalTaskDateISO(body.taskDateISO);
 
   if (!taskTitle) {
-    return jsonResponse(400, { error: 'taskTitle is required.' });
+    return jsonResponse(400, { error: 'taskTitle is required.' }, origin);
   }
   if (body.taskDateISO && !taskDateISO) {
-    return jsonResponse(400, { error: 'taskDateISO must be a valid YYYY-MM-DD date.' });
+    return jsonResponse(400, { error: 'taskDateISO must be a valid YYYY-MM-DD date.' }, origin);
   }
+
+  const systemPrompt = hintSystemPrompt();
+  const userPrompt = JSON.stringify({
+    taskTitle,
+    taskType,
+    taskDateISO: taskDateISO ?? undefined,
+  });
 
   try {
     const completion = await callHfChatCompletion({
       model: hintModel,
       temperature: 0.1,
-      max_tokens: 120,
+      max_tokens: 280,
+      reasoning_effort: 'low',
       messages: [
         {
           role: 'system',
-          content: hintSystemPrompt(),
+          content: systemPrompt,
         },
         {
           role: 'user',
-          content: JSON.stringify({
-            taskTitle,
-            taskType,
-            taskDateISO: taskDateISO ?? undefined,
-          }),
+          content: userPrompt,
         },
       ],
     });
 
-    const rawContent = completion?.choices?.[0]?.message?.content ?? '';
-    const hint = truncateWords(firstSentenceOnly(rawContent), maxHintWords) || fallbackHint(taskTitle);
+    const rawContent = extractAssistantContent(completion);
+    await recordAiCompletionUsage(authenticatedUserId, completion, [systemPrompt, userPrompt, rawContent]);
 
-    return jsonResponse(200, { hint, model: hintModel });
-  } catch {
-    return jsonResponse(200, { hint: fallbackHint(taskTitle), model: 'fallback' });
+    const hint = truncateWords(firstSentenceOnly(rawContent), maxHintWords);
+    if (!hint) {
+      throw new Error('Empty hint content.');
+    }
+
+    return jsonResponse(200, { hint, model: hintModel }, origin);
+  } catch (error) {
+    const errorMessage =
+      error instanceof Error && cleanText(error.message).length > 0
+        ? truncateText(error.message, 280)
+        : 'hint_failed';
+    console.error('[ai-assistant] hint failed', errorMessage);
+    return jsonResponse(200, { hint: fallbackHint(taskTitle), model: 'fallback', error: errorMessage }, origin);
   }
 }
 
-async function handleChat(body: Record<string, unknown>): Promise<Response> {
+async function handleChat(
+  body: Record<string, unknown>,
+  authenticatedUserId: string | undefined,
+  origin: string | null
+): Promise<Response> {
   const taskTitle = truncateText(body.taskTitle, maxTaskTitleLength);
   const message = truncateText(body.message, maxMessageLength);
   const taskType = parseTaskType(body.taskType);
@@ -680,13 +916,13 @@ async function handleChat(body: Record<string, unknown>): Promise<Response> {
   const compactHistory = sanitizeHistory(body.history);
 
   if (!taskTitle) {
-    return jsonResponse(400, { error: 'taskTitle is required.' });
+    return jsonResponse(400, { error: 'taskTitle is required.' }, origin);
   }
   if (!message) {
-    return jsonResponse(400, { error: 'message is required.' });
+    return jsonResponse(400, { error: 'message is required.' }, origin);
   }
   if (body.taskDateISO && !taskDateISO) {
-    return jsonResponse(400, { error: 'taskDateISO must be a valid YYYY-MM-DD date.' });
+    return jsonResponse(400, { error: 'taskDateISO must be a valid YYYY-MM-DD date.' }, origin);
   }
 
   try {
@@ -728,10 +964,20 @@ async function handleChat(body: Record<string, unknown>): Promise<Response> {
       model: chatModel,
       temperature: 0.35,
       max_tokens: maxTokens,
+      reasoning_effort: 'low',
       messages,
     });
 
-    const rawContent = completion?.choices?.[0]?.message?.content ?? '';
+    const rawContent = extractAssistantContent(completion);
+    await recordAiCompletionUsage(
+      authenticatedUserId,
+      completion,
+      [...messages.map((entry) => entry.content), rawContent]
+    );
+
+    if (!rawContent) {
+      throw new Error('Empty chat content.');
+    }
     const summaryWordCap = Math.max(maxSummaryWords, 100);
     const generalWordCap = Math.max(maxChatWords, 120);
     const sentenceLimit = chatMode === 'summary' ? 4 : enforceTaskSummaryFormat ? 2 : chatMode === 'general' ? 4 : 3;
@@ -750,47 +996,64 @@ async function handleChat(body: Record<string, unknown>): Promise<Response> {
       }
     }
 
-    reply = truncateText(reply, 1_200) || fallbackReply(taskTitle, message, chatMode);
-    return jsonResponse(200, { reply, model: chatModel });
-  } catch {
-    return jsonResponse(200, { reply: fallbackReply(taskTitle, message, chatMode), model: 'fallback' });
+    reply = truncateText(reply, 1_200);
+    if (!reply) {
+      throw new Error('Empty chat reply after normalization.');
+    }
+    return jsonResponse(200, { reply, model: chatModel }, origin);
+  } catch (error) {
+    const errorMessage =
+      error instanceof Error && cleanText(error.message).length > 0
+        ? truncateText(error.message, 280)
+        : 'chat_failed';
+    console.error('[ai-assistant] chat failed', errorMessage);
+    return jsonResponse(200, { reply: fallbackReply(taskTitle, message, chatMode), model: 'fallback', error: errorMessage }, origin);
   }
 }
 
-async function handleVoiceCommand(body: Record<string, unknown>): Promise<Response> {
+async function handleVoiceCommand(
+  body: Record<string, unknown>,
+  authenticatedUserId: string | undefined,
+  origin: string | null
+): Promise<Response> {
   const transcript = truncateText(body.transcript, maxVoiceTranscriptLength);
   const todayISO = parseTodayISO(body.todayISO);
   const tasks = sanitizeVoiceTaskCandidates(body.tasks);
 
   if (!transcript) {
-    return jsonResponse(400, { error: 'transcript is required.' });
+    return jsonResponse(400, { error: 'transcript is required.' }, origin);
   }
   if (body.todayISO && !todayISO) {
-    return jsonResponse(400, { error: 'todayISO must be a valid YYYY-MM-DD date.' });
+    return jsonResponse(400, { error: 'todayISO must be a valid YYYY-MM-DD date.' }, origin);
   }
 
   try {
+    const systemPrompt = voiceCommandSystemPrompt();
+    const userPrompt = JSON.stringify({
+      transcript,
+      todayISO,
+      tasks,
+    });
+
     const completion = await callHfChatCompletion({
       model: chatModel,
       temperature: 0.05,
       max_tokens: 320,
+      reasoning_effort: 'low',
       messages: [
         {
           role: 'system',
-          content: voiceCommandSystemPrompt(),
+          content: systemPrompt,
         },
         {
           role: 'user',
-          content: JSON.stringify({
-            transcript,
-            todayISO,
-            tasks,
-          }),
+          content: userPrompt,
         },
       ],
     });
 
-    const rawContent = completion?.choices?.[0]?.message?.content ?? '';
+    const rawContent = extractAssistantContent(completion);
+    await recordAiCompletionUsage(authenticatedUserId, completion, [systemPrompt, userPrompt, rawContent]);
     const jsonPayload = extractFirstJsonObject(rawContent);
     const parsed = jsonPayload ? (JSON.parse(jsonPayload) as Record<string, unknown>) : {};
 
@@ -836,7 +1099,7 @@ async function handleVoiceCommand(body: Record<string, unknown>): Promise<Respon
         confirmationMessage,
       },
       model: chatModel,
-    });
+    }, origin);
   } catch {
     const lowered = transcript.toLowerCase();
 
@@ -868,7 +1131,7 @@ async function handleVoiceCommand(body: Record<string, unknown>): Promise<Respon
             : 'Please say the task title you want to add.',
         },
         model: 'fallback',
-      });
+      }, origin);
     }
 
     if (/\b(remove|delete)\b/.test(lowered)) {
@@ -910,7 +1173,7 @@ async function handleVoiceCommand(body: Record<string, unknown>): Promise<Respon
             : 'I could not find a matching task to remove.',
         },
         model: 'fallback',
-      });
+      }, origin);
     }
 
     return jsonResponse(200, {
@@ -923,28 +1186,41 @@ async function handleVoiceCommand(body: Record<string, unknown>): Promise<Respon
           'I could not tell if you wanted to add or remove a task. Say "add task ..." or "remove task ...".',
       },
       model: 'fallback',
-    });
+    }, origin);
   }
 }
 
 serve(async (request) => {
+  const origin = request.headers.get('origin');
+  const respond = (status: number, payload: Record<string, unknown>) =>
+    jsonResponse(status, payload, origin);
+
   if (request.method === 'OPTIONS') {
-    return new Response('ok', { headers: corsHeaders });
+    return corsPolicy.preflightResponse(origin);
+  }
+  if (corsPolicy.isMisconfigured) {
+    return respond(500, { error: 'Invalid CORS configuration.' });
+  }
+  if (!corsPolicy.isOriginAllowed(origin)) {
+    return respond(403, { error: 'Origin not allowed by CORS policy.' });
+  }
+  if (isProduction && hasInsecureAuthPolicy) {
+    return respond(500, { error: 'Function auth policy misconfiguration.' });
   }
   if (request.method !== 'POST') {
-    return jsonResponse(405, { error: 'Method not allowed.' });
+    return respond(405, { error: 'Method not allowed.' });
   }
 
   const token = getBearerToken(request.headers.get('authorization'));
   let authenticatedUserId: string | undefined;
   if (!token) {
     if (requireAuthForAi && !allowAnonymousAi) {
-      return jsonResponse(401, { error: 'Missing bearer token.' });
+      return respond(401, { error: 'Missing bearer token.' });
     }
   } else {
     const userId = await resolveAuthenticatedUserId(token);
     if (!userId && requireAuthForAi && !allowAnonymousAi) {
-      return jsonResponse(401, { error: 'Invalid or expired token.' });
+      return respond(401, { error: 'Invalid or expired token.' });
     }
     if (userId) {
       authenticatedUserId = userId;
@@ -955,15 +1231,16 @@ serve(async (request) => {
   try {
     body = (await request.json()) as Record<string, unknown>;
   } catch {
-    return jsonResponse(400, { error: 'Request body must be valid JSON.' });
+    return respond(400, { error: 'Request body must be valid JSON.' });
   }
 
   const action = cleanText(body.action);
-  if ((action === 'hint' || action === 'chat') && !authenticatedUserId) {
-    return jsonResponse(401, { error: 'Missing or invalid bearer token.' });
+  const isModelAction = action === 'hint' || action === 'chat' || action === 'voice-command';
+  if ((action === 'hint' || action === 'chat') && !authenticatedUserId && !allowAnonymousAi) {
+    return respond(401, { error: 'Missing or invalid bearer token.' });
   }
 
-  if ((action === 'hint' || action === 'chat') && authenticatedUserId) {
+  if ((action === 'hint' || action === 'chat') && authenticatedUserId && !allowAiWithoutEntitlement) {
     let entitlementRow = await readEntitlementRow(authenticatedUserId);
     let isEntitled = isEntitledFromRow(entitlementRow);
 
@@ -981,22 +1258,33 @@ serve(async (request) => {
     }
 
     if (!isEntitled) {
-      return jsonResponse(403, {
+      return respond(403, {
         error: 'pro_required',
         featureKey: 'ai',
       });
     }
   }
 
-  if (action === 'hint') {
-    return await handleHint(body);
-  }
-  if (action === 'chat') {
-    return await handleChat(body);
-  }
-  if (action === 'voice-command') {
-    return await handleVoiceCommand(body);
+  if (isModelAction && authenticatedUserId) {
+    const limitReached = await isAiMonthlyTokenLimitReached(authenticatedUserId);
+    if (limitReached) {
+      return respond(429, {
+        error: 'AI monthly token limit reached. Please try again next month.',
+        code: 'ai_monthly_token_limit_reached',
+        monthlyTokenLimit: aiMonthlyTokenLimit,
+      });
+    }
   }
 
-  return jsonResponse(400, { error: 'action must be "hint", "chat", or "voice-command".' });
+  if (action === 'hint') {
+    return await handleHint(body, authenticatedUserId, origin);
+  }
+  if (action === 'chat') {
+    return await handleChat(body, authenticatedUserId, origin);
+  }
+  if (action === 'voice-command') {
+    return await handleVoiceCommand(body, authenticatedUserId, origin);
+  }
+
+  return respond(400, { error: 'action must be "hint", "chat", or "voice-command".' });
 });

@@ -3,6 +3,7 @@ import {
   Alert,
   Animated,
   Easing,
+  KeyboardAvoidingView,
   Linking,
   Modal,
   Platform,
@@ -26,8 +27,15 @@ import {
 } from 'react-native-heroicons/outline';
 import { SafeAreaView, useSafeAreaInsets } from 'react-native-safe-area-context';
 
+import {
+  AI_CHAT_SEARCH_MAX_LENGTH,
+  AI_MESSAGE_MAX_LENGTH,
+  AI_REPORT_DETAILS_MAX_LENGTH,
+} from '../constants/inputLimits';
 import { trackEvent } from '../services/analytics';
 import { fetchDaySketchSummary, fetchPlaceholderAiReply, fetchWeekSketchSummary } from '../services/aiAssistant';
+import { AiRequestError } from '../services/aiClient';
+import { getLockedFeatureCopy } from '../services/monetization';
 import {
   buildAiReportFallbackMailto,
   getAiReportSupportEmail,
@@ -40,7 +48,7 @@ import {
   getResolvedDailyTasksForDateFromState,
   useAppStore,
 } from '../store/AppStore';
-import { fontWeightFamily, type ThemeColors, useAppTheme } from '../theme/theme';
+import { fontWeightFamily, radii, spacing, type ThemeColors, useAppTheme } from '../theme/theme';
 import { addDays, startOfWeekMonday, toDateISO } from '../utils/date';
 import { getCompletedTaskCountForDate } from '../utils/taskStats';
 import { useBlurActiveElementOnWeb } from '../utils/webFocus';
@@ -49,6 +57,7 @@ const PROMPT_CARDS = ['summarize my day', 'summarize my week', 'summarize my hig
 const COMPOSER_BOTTOM_OFFSET = 3;
 const COMPOSER_MIN_HEIGHT = 52;
 const CHAT_BOTTOM_GAP = 10;
+const COMPOSER_VERTICAL_SPACE = COMPOSER_MIN_HEIGHT + 10;
 const AI_REPORT_REASONS: Array<{ value: AiReportReason; label: string }> = [
   { value: 'unsafe', label: 'Unsafe advice' },
   { value: 'harassment', label: 'Harassment' },
@@ -115,7 +124,12 @@ function formatWeekRange(weekStart: Date): string {
   return `${startLabel} - ${endLabel}`;
 }
 
-export function AiAssistantScreen() {
+type AiAssistantScreenProps = {
+  scrollToTopSignal?: number;
+  footerOpenSignal?: number;
+};
+
+export function AiAssistantScreen({ scrollToTopSignal = 0, footerOpenSignal = 0 }: AiAssistantScreenProps) {
   const { colors } = useAppTheme();
   const styles = useMemo(() => createStyles(colors), [colors]);
   const insets = useSafeAreaInsets();
@@ -147,10 +161,15 @@ export function AiAssistantScreen() {
   useBlurActiveElementOnWeb(isMenuOpen);
   const searchInputRef = useRef<TextInput>(null);
   const voiceCaptureAbortControllerRef = useRef<AbortController | null>(null);
+  const chatScrollRef = useRef<ScrollView>(null);
   const voiceStatusOpacity = useRef(new Animated.Value(0)).current;
   const voiceStatusTranslateY = useRef(new Animated.Value(4)).current;
   const voiceStatusDismissTimeoutRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const voiceStatusRequestRef = useRef(0);
+  const hasAskedInSessionRef = useRef(false);
+  const lastHandledFooterOpenSignalRef = useRef(0);
+  const lastAutoScrollChatKeyRef = useRef<string | null>(null);
+  const [showDefaultBeforeFirstAsk, setShowDefaultBeforeFirstAsk] = useState(false);
 
   const chats = useMemo(
     () => Object.values(state.aiTaskChats).sort((left, right) => (left.updatedAtISO > right.updatedAtISO ? -1 : 1)),
@@ -172,8 +191,19 @@ export function AiAssistantScreen() {
   const activeChat = getActiveAiTaskChat();
   const activeMessages = activeChat?.messages ?? [];
   const isAiLocked = state.monetization.planTier === 'free';
+  const aiLockedCopy = getLockedFeatureCopy('ai_coach');
   const viewportWidth = width > 0 ? width : 390;
   const drawerWidth = Math.max(284, Math.min(328, Math.floor(viewportWidth * 0.66)));
+  const shouldShowChat = !isAiLocked && !showDefaultBeforeFirstAsk && activeMessages.length > 0;
+  const keyboardVerticalOffset = 0;
+
+  const scrollToLatestMessage = (animated: boolean) => {
+    requestAnimationFrame(() => {
+      requestAnimationFrame(() => {
+        chatScrollRef.current?.scrollToEnd({ animated });
+      });
+    });
+  };
 
   useEffect(() => {
     return () => {
@@ -185,6 +215,63 @@ export function AiAssistantScreen() {
       }
     };
   }, []);
+
+  useEffect(() => {
+    if (scrollToTopSignal <= 0) {
+      return;
+    }
+    if (isAiLocked || showDefaultBeforeFirstAsk || activeMessages.length === 0) {
+      return;
+    }
+    scrollToLatestMessage(false);
+  }, [activeMessages.length, isAiLocked, scrollToTopSignal, showDefaultBeforeFirstAsk]);
+
+  useEffect(() => {
+    if (isAiLocked) {
+      setShowDefaultBeforeFirstAsk(false);
+      hasAskedInSessionRef.current = false;
+      return;
+    }
+
+    if (!hasAskedInSessionRef.current) {
+      setShowDefaultBeforeFirstAsk(true);
+    }
+  }, [isAiLocked]);
+
+  useEffect(() => {
+    if (footerOpenSignal <= lastHandledFooterOpenSignalRef.current) {
+      return;
+    }
+    lastHandledFooterOpenSignalRef.current = footerOpenSignal;
+
+    if (isAiLocked) {
+      return;
+    }
+
+    if (!hasAskedInSessionRef.current) {
+      setShowDefaultBeforeFirstAsk(true);
+      return;
+    }
+
+    if (activeMessages.length > 0 && !showDefaultBeforeFirstAsk) {
+      scrollToLatestMessage(false);
+    }
+  }, [activeMessages.length, footerOpenSignal, isAiLocked, showDefaultBeforeFirstAsk]);
+
+  useEffect(() => {
+    if (isAiLocked || showDefaultBeforeFirstAsk) {
+      lastAutoScrollChatKeyRef.current = null;
+      return;
+    }
+
+    const chatKey = activeChat ? `${activeChat.taskId}:${activeMessages.length}` : null;
+    if (!chatKey || chatKey === lastAutoScrollChatKeyRef.current || activeMessages.length === 0) {
+      return;
+    }
+
+    lastAutoScrollChatKeyRef.current = chatKey;
+    scrollToLatestMessage(true);
+  }, [activeChat, activeMessages.length, isAiLocked, showDefaultBeforeFirstAsk]);
 
   const clearVoiceStatusDismissTimeout = () => {
     if (voiceStatusDismissTimeoutRef.current) {
@@ -276,7 +363,7 @@ export function AiAssistantScreen() {
   const gateAiCoach = (screen: string = 'ai_assistant'): boolean => {
     const now = new Date();
     const gate = canUseFeature('ai_coach', now);
-    if (gate.allowed) {
+    if (!isAiLocked && gate.allowed) {
       return true;
     }
 
@@ -288,7 +375,15 @@ export function AiAssistantScreen() {
       screen,
     });
 
-    if (canShowFullScreenPaywall(nowISO)) {
+    if (isAiLocked) {
+      queuePaywallPrompt({
+        source: 'limit',
+        surface: 'fullscreen',
+        featureKey: 'ai_coach',
+        screen,
+        requestedAtISO: nowISO,
+      });
+    } else if (canShowFullScreenPaywall(nowISO)) {
       queuePaywallPrompt({
         source: 'limit',
         surface: 'fullscreen',
@@ -305,10 +400,38 @@ export function AiAssistantScreen() {
         requestedAtISO: nowISO,
       });
     } else {
-      showVoiceStatus('AI task assistance is available on Pro.', 2600);
+      showVoiceStatus(aiLockedCopy.title, 2600);
     }
 
     return false;
+  };
+
+  const onLockedSurfaceTap = (surfaceId: string, screen: string): void => {
+    trackEvent('locked_surface_tapped', {
+      surface_id: surfaceId,
+      feature_key: 'ai_coach',
+      screen,
+    });
+    void gateAiCoach(screen);
+  };
+
+  const openUpgradeFromTopBanner = () => {
+    onLockedSurfaceTap('ai_top_banner_locked', 'ai_assistant_top_banner');
+  };
+
+  const getAiErrorMessage = (error: unknown, fallback: string): string => {
+    if (error instanceof AiRequestError) {
+      if (error.status === 401) {
+        return 'AI requires an active account session. Please sign in again.';
+      }
+      if (error.status === 403) {
+        return aiLockedCopy.title;
+      }
+    }
+    if (error instanceof Error && error.message.trim().length > 0) {
+      return error.message.trim();
+    }
+    return fallback;
   };
 
   const openSearch = () => {
@@ -325,6 +448,7 @@ export function AiAssistantScreen() {
       taskTitle: buildNewChatTitle(chats.length),
       taskType: 'daily',
     });
+    setShowDefaultBeforeFirstAsk(false);
     setActiveAiTask(taskId);
     setDraftMessage('');
     setChatSearch('');
@@ -333,6 +457,7 @@ export function AiAssistantScreen() {
   };
 
   const selectChat = (taskId: string) => {
+    setShowDefaultBeforeFirstAsk(false);
     setActiveAiTask(taskId);
     closeDrawer();
   };
@@ -350,17 +475,21 @@ export function AiAssistantScreen() {
       return;
     }
 
-    const currentChat = activeChat;
+    const shouldStartFreshSessionChat = showDefaultBeforeFirstAsk && !hasAskedInSessionRef.current;
+    const currentChat = shouldStartFreshSessionChat ? undefined : activeChat;
     const chatTaskId = currentChat?.taskId ?? `ask-pace-${Date.now()}`;
     const chatTitle = currentChat?.taskTitle ?? buildNewChatTitle(chats.length);
     const chatTaskType = currentChat?.taskType ?? 'daily';
     const chatTaskDateISO = currentChat?.taskDateISO;
-    const history = activeMessages
+    const history = (currentChat?.messages ?? [])
       .filter((message) => message.role !== 'system')
       .map((message) => ({
         role: message.role,
         content: message.content,
       }));
+
+    hasAskedInSessionRef.current = true;
+    setShowDefaultBeforeFirstAsk(false);
 
     if (!currentChat) {
       ensureAiTaskChat({
@@ -486,9 +615,19 @@ export function AiAssistantScreen() {
             tier: state.monetization.planTier,
           });
         }
-      } catch {
-        void gateAiCoach('ai_assistant_send');
-        showVoiceStatus('AI task assistance is available on Pro.', 2600);
+      } catch (error) {
+        if (error instanceof AiRequestError && error.status === 403) {
+          void gateAiCoach('ai_assistant_send');
+          showVoiceStatus(aiLockedCopy.title, 2600);
+          return;
+        }
+        const message = getAiErrorMessage(error, 'Could not fetch an AI reply right now.');
+        appendAiTaskChatMessage({
+          taskId: chatTaskId,
+          role: 'assistant',
+          content: message,
+        });
+        showVoiceStatus(message, 3200);
       } finally {
         setIsSending(false);
       }
@@ -500,7 +639,7 @@ export function AiAssistantScreen() {
       return;
     }
     if (isAiLocked) {
-      void gateAiCoach('ai_assistant_voice');
+      onLockedSurfaceTap('ai_voice_button_locked', 'ai_assistant_voice');
       return;
     }
 
@@ -680,138 +819,165 @@ export function AiAssistantScreen() {
 
   return (
     <SafeAreaView edges={['top', 'left', 'right']} style={styles.safeArea}>
-      <View style={styles.screen}>
-        <View style={styles.headerCluster}>
-          <Pressable onPress={openDrawer} style={styles.headerMenuButton} hitSlop={14}>
-            <Bars3Icon color={colors.textPrimary} size={23} strokeWidth={2.15} />
-          </Pressable>
-        </View>
+      <KeyboardAvoidingView
+        style={styles.keyboardAvoiding}
+        behavior={Platform.OS === 'ios' ? 'padding' : 'height'}
+        keyboardVerticalOffset={keyboardVerticalOffset}
+      >
+        <View style={styles.screen}>
+          <View style={styles.headerCluster}>
+            <Pressable onPress={openDrawer} style={styles.headerMenuButton} hitSlop={14}>
+              <Bars3Icon color={colors.textPrimary} size={23} strokeWidth={2.15} />
+            </Pressable>
+          </View>
 
-        <View style={styles.mainBody}>
-          {activeMessages.length > 0 ? (
-            <ScrollView
-              style={styles.chatScroll}
-              contentContainerStyle={[
-                styles.chatScrollContent,
-                {
-                  paddingBottom: COMPOSER_BOTTOM_OFFSET + COMPOSER_MIN_HEIGHT + CHAT_BOTTOM_GAP,
-                },
-              ]}
-              showsVerticalScrollIndicator={false}
-            >
-              {activeMessages.map((message, index) => {
-                const isUserMessage = message.role === 'user';
-                return (
-                  <View
-                    key={message.id}
-                    style={[
-                      styles.messageBubble,
-                      isUserMessage ? styles.messageBubbleUser : styles.messageBubbleAssistant,
-                    ]}
-                  >
-                    <Text
+          <View style={styles.mainBody}>
+            {isAiLocked ? (
+              <View style={styles.lockedOnlyWrap}>
+                <Text style={[styles.lockedOnlyTitle, { fontFamily: fontWeightFamily(fontFamily, 'semiBold') }]}>
+                  AI Coach is available on Pro.
+                </Text>
+                <Text style={[styles.lockedOnlyBody, { fontFamily }]}>{aiLockedCopy.body}</Text>
+                <Pressable
+                  onPress={openUpgradeFromTopBanner}
+                  style={styles.lockedOnlyCtaButton}
+                  accessibilityRole="button"
+                  accessibilityLabel="Upgrade to Pro to enable AI Coach."
+                >
+                  <Text style={[styles.lockedOnlyCtaText, { fontFamily: fontWeightFamily(fontFamily, 'semiBold') }]}>
+                    Upgrade to Pro
+                  </Text>
+                </Pressable>
+              </View>
+            ) : shouldShowChat ? (
+              <ScrollView
+                ref={chatScrollRef}
+                style={styles.chatScroll}
+                contentContainerStyle={[
+                  styles.chatScrollContent,
+                  {
+                    paddingBottom: CHAT_BOTTOM_GAP,
+                  },
+                ]}
+                keyboardShouldPersistTaps="handled"
+                showsVerticalScrollIndicator={false}
+              >
+                {activeMessages.map((message, index) => {
+                  const isUserMessage = message.role === 'user';
+                  return (
+                    <View
+                      key={message.id}
                       style={[
-                        styles.messageText,
-                        isUserMessage ? styles.messageTextUser : styles.messageTextAssistant,
-                        { fontFamily },
+                        styles.messageBubble,
+                        isUserMessage ? styles.messageBubbleUser : styles.messageBubbleAssistant,
                       ]}
                     >
-                      {message.content}
-                    </Text>
-                    {!isUserMessage ? (
-                      <Pressable
-                        onPress={() => openReportModal(index)}
-                        style={styles.reportActionButton}
-                        hitSlop={8}
+                      <Text
+                        style={[
+                          styles.messageText,
+                          isUserMessage ? styles.messageTextUser : styles.messageTextAssistant,
+                          { fontFamily },
+                        ]}
                       >
-                        <Text style={[styles.reportActionText, { fontFamily }]}>Report</Text>
-                      </Pressable>
-                    ) : null}
-                  </View>
-                );
-              })}
-            </ScrollView>
-          ) : (
-            <View style={styles.centerWrap}>
-              <Text style={[styles.promptTitle, { fontFamily: fontWeightFamily(fontFamily, 'semiBold') }]}>
-                What can I help with?
-              </Text>
-              <View style={styles.cardsGrid}>
-                {PROMPT_CARDS.map((cardTitle) => (
-                  <Pressable
-                    key={cardTitle}
-                    onPress={isAiLocked ? () => void gateAiCoach('ai_assistant_prompt_card') : () => setDraftMessage(cardTitle)}
-                    style={[styles.promptCard, isAiLocked && styles.promptCardLocked]}
-                  >
-                    {isAiLocked ? <LockClosedIcon color={colors.textSecondary} size={12} strokeWidth={2.4} /> : null}
-                    <Text style={[styles.promptCardText, { fontFamily }]}>{cardTitle}</Text>
-                  </Pressable>
-                ))}
+                        {message.content}
+                      </Text>
+                      {!isUserMessage ? (
+                        <Pressable
+                          onPress={() => openReportModal(index)}
+                          style={styles.reportActionButton}
+                          hitSlop={8}
+                        >
+                          <Text style={[styles.reportActionText, { fontFamily }]}>Report</Text>
+                        </Pressable>
+                      ) : null}
+                    </View>
+                  );
+                })}
+              </ScrollView>
+            ) : (
+              <View style={styles.centerWrap}>
+                <Text style={[styles.promptTitle, { fontFamily: fontWeightFamily(fontFamily, 'semiBold') }]}>
+                  What can I help with?
+                </Text>
+                <View style={styles.cardsGrid}>
+                  {PROMPT_CARDS.map((cardTitle) => (
+                    <Pressable
+                      key={cardTitle}
+                      onPress={() => setDraftMessage(cardTitle)}
+                      style={styles.promptCard}
+                      accessibilityRole="button"
+                      accessibilityLabel={`Prompt: ${cardTitle}`}
+                    >
+                      <Text style={[styles.promptCardText, { fontFamily }]}>{cardTitle}</Text>
+                    </Pressable>
+                  ))}
+                </View>
               </View>
-            </View>
-          )}
-        </View>
-
-        <View style={styles.composerBlock}>
-          <View style={styles.composerWrap}>
-            <View style={styles.inputWrap}>
-              <TextInput
-                value={draftMessage}
-                onChangeText={setDraftMessage}
-                editable={!isAiLocked && !isSending && !isListening}
-                placeholder={isAiLocked ? 'AI task assistance is Pro' : isSending ? 'Sending...' : isListening ? 'Listening...' : 'Ask anything'}
-                placeholderTextColor={colors.textSecondary}
-                style={[styles.input, { fontFamily }]}
-                returnKeyType="send"
-                onSubmitEditing={isAiLocked ? () => void gateAiCoach('ai_assistant_submit') : sendMessage}
-              />
-              {isListening ? (
-                <Pressable onPress={stopVoiceMessageCapture} style={styles.micCancelButton}>
-                  <XMarkIcon color={colors.textOnDanger} size={21} strokeWidth={2.4} />
-                </Pressable>
-              ) : (
-                <Pressable
-                  onPress={() => {
-                    void captureVoiceMessage();
-                  }}
-                  disabled={isSending}
-                  style={[styles.micButton, isSending && styles.micButtonDisabled]}
-                >
-                  <MicrophoneIcon color={colors.textPrimary} size={21} strokeWidth={2.1} />
-                </Pressable>
-              )}
-              <Pressable
-                onPress={isAiLocked ? () => void gateAiCoach('ai_assistant_send') : sendMessage}
-                disabled={isSending || isListening || (!isAiLocked && draftMessage.trim().length === 0)}
-                style={[
-                  styles.sendButton,
-                  (isSending || isListening || (!isAiLocked && draftMessage.trim().length === 0)) && styles.sendButtonDisabled,
-                  isAiLocked && styles.sendButtonLocked,
-                ]}
-              >
-                {isAiLocked ? (
-                  <LockClosedIcon color={colors.textOnAccent} size={18} strokeWidth={2.4} />
-                ) : (
-                  <ArrowUpIcon color={colors.textOnAccent} size={20} strokeWidth={2.5} />
-                )}
-              </Pressable>
-            </View>
+            )}
           </View>
-          {voiceStatusMessage.length > 0 ? (
-            <Animated.View
-              style={[
-                styles.voiceStatusWrap,
-                {
-                  opacity: voiceStatusOpacity,
-                  transform: [{ translateY: voiceStatusTranslateY }],
-                },
-              ]}
-            >
-              <Text style={[styles.voiceStatusText, { fontFamily }]}>{voiceStatusMessage}</Text>
-            </Animated.View>
+
+          {!isAiLocked ? (
+            <View style={styles.composerBlock}>
+              <View style={styles.composerWrap}>
+                <View style={styles.inputWrap}>
+                  <TextInput
+                    value={draftMessage}
+                    onChangeText={setDraftMessage}
+                    editable={!isSending && !isListening}
+                    placeholder={isSending ? 'Sending...' : isListening ? 'Listening...' : 'Ask anything'}
+                    maxLength={AI_MESSAGE_MAX_LENGTH}
+                    placeholderTextColor={colors.textSecondary}
+                    style={[styles.input, { fontFamily }]}
+                    returnKeyType="send"
+                    onFocus={() => scrollToLatestMessage(true)}
+                    onSubmitEditing={sendMessage}
+                  />
+                  {isListening ? (
+                    <Pressable onPress={stopVoiceMessageCapture} style={styles.micCancelButton}>
+                      <XMarkIcon color={colors.textOnDanger} size={21} strokeWidth={2.4} />
+                    </Pressable>
+                  ) : (
+                    <Pressable
+                      onPress={() => {
+                        void captureVoiceMessage();
+                      }}
+                      disabled={isSending}
+                      style={[styles.micButton, isSending && styles.micButtonDisabled]}
+                    >
+                      <MicrophoneIcon color={colors.textPrimary} size={21} strokeWidth={2.1} />
+                    </Pressable>
+                  )}
+                  <Pressable
+                    onPress={sendMessage}
+                    disabled={isSending || isListening || draftMessage.trim().length === 0}
+                    style={[
+                      styles.sendButton,
+                      (isSending || isListening || draftMessage.trim().length === 0) && styles.sendButtonDisabled,
+                    ]}
+                    accessibilityRole="button"
+                    accessibilityLabel="Send message"
+                  >
+                    <ArrowUpIcon color={colors.textOnAccent} size={20} strokeWidth={2.5} />
+                  </Pressable>
+                </View>
+              </View>
+              {voiceStatusMessage.length > 0 ? (
+                <Animated.View
+                  style={[
+                    styles.voiceStatusWrap,
+                    {
+                      opacity: voiceStatusOpacity,
+                      transform: [{ translateY: voiceStatusTranslateY }],
+                    },
+                  ]}
+                >
+                  <Text style={[styles.voiceStatusText, { fontFamily }]}>{voiceStatusMessage}</Text>
+                </Animated.View>
+              ) : null}
+            </View>
           ) : null}
         </View>
-      </View>
+      </KeyboardAvoidingView>
 
       <Modal
         visible={Boolean(reportTarget)}
@@ -858,7 +1024,7 @@ export function AiAssistantScreen() {
               editable={!isSubmittingReport}
               style={[styles.reportDetailsInput, { fontFamily }]}
               multiline
-              maxLength={500}
+              maxLength={AI_REPORT_DETAILS_MAX_LENGTH}
               placeholder="Optional details (what happened?)"
               placeholderTextColor={colors.textSecondary}
             />
@@ -917,6 +1083,7 @@ export function AiAssistantScreen() {
                   value={chatSearch}
                   onChangeText={setChatSearch}
                   placeholder="Search chats"
+                  maxLength={AI_CHAT_SEARCH_MAX_LENGTH}
                   placeholderTextColor={colors.textSecondary}
                   style={[styles.searchInlineInput, { fontFamily }]}
                 />
@@ -982,6 +1149,9 @@ function createStyles(colors: ThemeColors) {
       flex: 1,
       backgroundColor: colors.background,
     },
+    keyboardAvoiding: {
+      flex: 1,
+    },
     screen: {
       flex: 1,
       paddingHorizontal: 16,
@@ -1006,10 +1176,126 @@ function createStyles(colors: ThemeColors) {
     mainBody: {
       flex: 1,
     },
+    lockedOnlyWrap: {
+      flex: 1,
+      justifyContent: 'center',
+      alignItems: 'center',
+      paddingHorizontal: spacing.lg,
+      gap: 8,
+    },
+    lockedOnlyTitle: {
+      color: colors.textPrimary,
+      fontSize: 24,
+      lineHeight: 30,
+      textAlign: 'center',
+    },
+    lockedOnlyBody: {
+      color: colors.textSecondary,
+      fontSize: 14,
+      lineHeight: 20,
+      textAlign: 'center',
+    },
+    lockedOnlyCtaButton: {
+      marginTop: 6,
+      minHeight: 44,
+      borderRadius: 12,
+      backgroundColor: colors.accent,
+      alignItems: 'center',
+      justifyContent: 'center',
+      paddingHorizontal: 14,
+    },
+    lockedOnlyCtaText: {
+      color: colors.textOnAccent,
+      fontSize: 14,
+      lineHeight: 18,
+    },
+    lockedTopBanner: {
+      marginTop: 8,
+      marginBottom: 12,
+      borderRadius: radii.card,
+      borderWidth: 1,
+      borderColor: colors.border,
+      backgroundColor: colors.surface,
+      paddingHorizontal: spacing.md,
+      paddingVertical: spacing.sm,
+      gap: 6,
+    },
+    lockedTopBannerPill: {
+      alignSelf: 'flex-start',
+      flexDirection: 'row',
+      alignItems: 'center',
+      gap: 4,
+      borderRadius: 999,
+      borderWidth: 1,
+      borderColor: colors.border,
+      backgroundColor: colors.surfaceSoft,
+      paddingHorizontal: 8,
+      paddingVertical: 2,
+    },
+    lockedTopBannerPillText: {
+      color: colors.textSecondary,
+      fontSize: 11,
+    },
+    lockedTopBannerTitle: {
+      color: colors.textPrimary,
+      fontSize: 18,
+      lineHeight: 24,
+    },
+    lockedTopBannerBody: {
+      color: colors.textSecondary,
+      fontSize: 13,
+      lineHeight: 18,
+    },
+    lockedTopBannerCta: {
+      color: colors.accent,
+      fontSize: 13,
+      marginTop: 1,
+    },
     centerWrap: {
       flex: 1,
       justifyContent: 'center',
       marginTop: -18,
+    },
+    lockedHeroCard: {
+      marginBottom: 14,
+      borderRadius: radii.card,
+      borderWidth: 1,
+      borderColor: colors.border,
+      backgroundColor: colors.surface,
+      paddingHorizontal: spacing.md,
+      paddingVertical: spacing.sm,
+      gap: 6,
+    },
+    lockedHeroPill: {
+      alignSelf: 'flex-start',
+      flexDirection: 'row',
+      alignItems: 'center',
+      gap: 4,
+      borderRadius: 999,
+      borderWidth: 1,
+      borderColor: colors.border,
+      backgroundColor: colors.surfaceSoft,
+      paddingHorizontal: 8,
+      paddingVertical: 2,
+    },
+    lockedHeroPillText: {
+      color: colors.textSecondary,
+      fontSize: 11,
+    },
+    lockedHeroTitle: {
+      color: colors.textPrimary,
+      fontSize: 18,
+      lineHeight: 24,
+    },
+    lockedHeroBody: {
+      color: colors.textSecondary,
+      fontSize: 13,
+      lineHeight: 19,
+    },
+    lockedHeroCta: {
+      color: colors.accent,
+      fontSize: 13,
+      marginTop: 2,
     },
     promptTitle: {
       textAlign: 'center',
@@ -1098,16 +1384,32 @@ function createStyles(colors: ThemeColors) {
       lineHeight: 14,
     },
     composerWrap: {
-      minHeight: 52,
+      minHeight: COMPOSER_MIN_HEIGHT,
       flexDirection: 'row',
       alignItems: 'center',
     },
     composerBlock: {
-      position: 'absolute',
-      left: 4,
-      right: 4,
-      bottom: COMPOSER_BOTTOM_OFFSET,
+      minHeight: COMPOSER_VERTICAL_SPACE,
+      paddingHorizontal: 4,
+      paddingTop: 4,
+      paddingBottom: COMPOSER_BOTTOM_OFFSET,
       gap: 6,
+    },
+    lockedComposerHint: {
+      minHeight: 30,
+      borderRadius: 999,
+      borderWidth: 1,
+      borderColor: colors.border,
+      backgroundColor: colors.surface,
+      paddingHorizontal: 10,
+      flexDirection: 'row',
+      alignItems: 'center',
+      justifyContent: 'center',
+      gap: 6,
+    },
+    lockedComposerHintText: {
+      color: colors.textSecondary,
+      fontSize: 12,
     },
     inputWrap: {
       flex: 1,

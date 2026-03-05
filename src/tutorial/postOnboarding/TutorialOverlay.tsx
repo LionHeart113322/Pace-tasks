@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { AccessibilityInfo, Animated, Pressable, StyleSheet, Text, View, useWindowDimensions } from 'react-native';
 import { ChevronDownIcon } from 'react-native-heroicons/outline';
 import Svg, { Path } from 'react-native-svg';
@@ -6,8 +6,26 @@ import Svg, { Path } from 'react-native-svg';
 import { buildShadowStyle, colorWithAlpha } from '../../theme/shadow';
 import { fontWeightFamily, radii, spacing, type ThemeColors, useAppTheme } from '../../theme/theme';
 import { isStepOwnedByAnchors, TASK_EDITOR_MODAL_TUTORIAL_ANCHOR_IDS } from './modalSpotlightTargets';
-import { buildMaskPath, clampNumber, toSpotlightHole } from './spotlightGeometry';
+import { buildMaskPath, clampNumber, toLocalRect, toSpotlightHole } from './spotlightGeometry';
+import type { AnchorRect } from './types';
 import { usePostOnboardingTutorial } from './usePostOnboardingTutorial';
+
+const COACH_CARD_HEIGHT = 188;
+const BOTTOM_CARD_SLOT_STEP_IDS = new Set([
+  'daily_add_task',
+  'finish',
+]);
+
+function isRectWithinBounds(rect: AnchorRect, boundsWidth: number, boundsHeight: number): boolean {
+  return (
+    rect.width > 1 &&
+    rect.height > 1 &&
+    rect.x < boundsWidth &&
+    rect.y < boundsHeight &&
+    rect.x + rect.width > 0 &&
+    rect.y + rect.height > 0
+  );
+}
 
 function getPrimaryLabel(stepId: string): string {
   if (stepId === 'finish') {
@@ -20,8 +38,10 @@ export function TutorialOverlay() {
   const { colors } = useAppTheme();
   const styles = useMemo(() => createStyles(colors), [colors]);
   const { width, height } = useWindowDimensions();
+  const overlayRef = useRef<View>(null);
   const arrowPulse = useRef(new Animated.Value(0)).current;
-  const [cardHeight, setCardHeight] = useState(172);
+  const [overlaySize, setOverlaySize] = useState({ width: 0, height: 0 });
+  const [overlayWindowRect, setOverlayWindowRect] = useState<AnchorRect | null>(null);
   const {
     visibleStep,
     activeAnchorRect,
@@ -31,19 +51,59 @@ export function TutorialOverlay() {
     advanceCurrentStepViaGotIt,
     finalizeTutorial,
   } = usePostOnboardingTutorial();
+
+  const measureOverlayRect = useCallback(() => {
+    const overlayNode = overlayRef.current;
+    if (!overlayNode) {
+      return;
+    }
+
+    overlayNode.measureInWindow((x, y, measuredWidth, measuredHeight) => {
+      if (measuredWidth <= 1 || measuredHeight <= 1) {
+        return;
+      }
+      setOverlayWindowRect((previous) => {
+        if (
+          previous &&
+          Math.abs(previous.x - x) < 1 &&
+          Math.abs(previous.y - y) < 1 &&
+          Math.abs(previous.width - measuredWidth) < 1 &&
+          Math.abs(previous.height - measuredHeight) < 1
+        ) {
+          return previous;
+        }
+        return {
+          x,
+          y,
+          width: measuredWidth,
+          height: measuredHeight,
+        };
+      });
+    });
+  }, []);
+
   const isModalOwnedStep = Boolean(
     visibleStep && isStepOwnedByAnchors(visibleStep, TASK_EDITOR_MODAL_TUTORIAL_ANCHOR_IDS)
   );
   const shouldRenderOverlay = Boolean(visibleStep && !isModalOwnedStep);
-  const spotlightHole =
-    shouldRenderOverlay && activeAnchorRect
-      ? toSpotlightHole(activeAnchorRect, {
-          boundsWidth: width,
-          boundsHeight: height,
+  const overlayWidth = overlaySize.width > 0 ? overlaySize.width : width;
+  const overlayHeight = overlaySize.height > 0 ? overlaySize.height : height;
+  const localActiveAnchorRect =
+    shouldRenderOverlay && activeAnchorRect && overlayWindowRect ? toLocalRect(activeAnchorRect, overlayWindowRect) : null;
+  const visibleActiveAnchorRect =
+    localActiveAnchorRect && isRectWithinBounds(localActiveAnchorRect, overlayWidth, overlayHeight)
+      ? localActiveAnchorRect
+      : null;
+  const freshSpotlightHole =
+    visibleActiveAnchorRect
+      ? toSpotlightHole(visibleActiveAnchorRect, {
+          boundsWidth: overlayWidth,
+          boundsHeight: overlayHeight,
           padding: 10,
           radius: 16,
         })
       : null;
+  const spotlightHole = shouldRenderOverlay ? freshSpotlightHole : null;
 
   useEffect(() => {
     if (!shouldRenderOverlay || !visibleStep) {
@@ -80,30 +140,74 @@ export function TutorialOverlay() {
     };
   }, [arrowPulse, shouldRenderOverlay, spotlightHole, visibleStep]);
 
+  useEffect(() => {
+    if (!shouldRenderOverlay) {
+      return;
+    }
+    requestAnimationFrame(() => {
+      measureOverlayRect();
+    });
+  }, [measureOverlayRect, shouldRenderOverlay, overlayWidth, overlayHeight]);
+
   if (!visibleStep || !shouldRenderOverlay) {
     return null;
   }
 
   const safeInset = spacing.sm;
-  const cardWidth = Math.min(width - spacing.md * 2, 380);
+  const cardHeight = COACH_CARD_HEIGHT;
+  const cardWidth = Math.min(overlayWidth - spacing.md * 2, 380);
+  const cardLeft = clampNumber(
+    (overlayWidth - cardWidth) / 2,
+    safeInset,
+    Math.max(safeInset, overlayWidth - cardWidth - safeInset)
+  );
   const cardMinTop = safeInset;
-  const cardMaxTop = Math.max(cardMinTop, height - cardHeight - safeInset);
-  const cardTop = (() => {
+  const cardMaxTop = Math.max(cardMinTop, overlayHeight - cardHeight - safeInset);
+  const topSlotTop = clampNumber(spacing.lg, cardMinTop, cardMaxTop);
+  const bottomSlotTop = clampNumber(overlayHeight - cardHeight - spacing.lg, cardMinTop, cardMaxTop);
+  const resolvedCardTop = BOTTOM_CARD_SLOT_STEP_IDS.has(visibleStep.id) ? bottomSlotTop : topSlotTop;
+  const arrowLeft = spotlightHole
+    ? clampNumber(spotlightHole.x + spotlightHole.width / 2 - 17, 8, Math.max(8, overlayWidth - 42))
+    : 8;
+  const { arrowTop, arrowPointsDown } = (() => {
     if (!spotlightHole) {
-      return clampNumber(height - cardHeight - spacing.lg, cardMinTop, cardMaxTop);
+      return { arrowTop: 8, arrowPointsDown: true };
     }
 
-    const belowTop = spotlightHole.y + spotlightHole.height + 14;
-    const aboveTop = spotlightHole.y - cardHeight - 14;
-    const belowSpace = height - belowTop - safeInset;
-    const aboveSpace = spotlightHole.y - safeInset - 14;
-    const preferBelow = belowSpace >= cardHeight || belowSpace >= aboveSpace;
-    return clampNumber(preferBelow ? belowTop : aboveTop, cardMinTop, cardMaxTop);
+    const minArrowTop = 8;
+    const maxArrowTop = Math.max(8, overlayHeight - 42);
+    const topCandidate = clampNumber(spotlightHole.y - 42, minArrowTop, maxArrowTop);
+    const bottomCandidate = clampNumber(spotlightHole.y + spotlightHole.height + 4, minArrowTop, maxArrowTop);
+    const cardBottom = resolvedCardTop + cardHeight;
+    const overlapsCard = (candidateTop: number) => {
+      const candidateBottom = candidateTop + 34;
+      return candidateBottom > resolvedCardTop - 4 && candidateTop < cardBottom + 4;
+    };
+
+    const preferTop = resolvedCardTop < spotlightHole.y;
+    const preferredTop = preferTop ? topCandidate : bottomCandidate;
+    const alternateTop = preferTop ? bottomCandidate : topCandidate;
+    let useTopPlacement = preferTop;
+    let resolvedArrowTop = preferredTop;
+
+    if (overlapsCard(resolvedArrowTop) && !overlapsCard(alternateTop)) {
+      useTopPlacement = !preferTop;
+      resolvedArrowTop = alternateTop;
+    } else if (overlapsCard(resolvedArrowTop) && overlapsCard(alternateTop)) {
+      const cardCenter = resolvedCardTop + cardHeight / 2;
+      const preferredDistance = Math.abs(resolvedArrowTop + 17 - cardCenter);
+      const alternateDistance = Math.abs(alternateTop + 17 - cardCenter);
+      if (alternateDistance > preferredDistance) {
+        useTopPlacement = !preferTop;
+        resolvedArrowTop = alternateTop;
+      }
+    }
+
+    return {
+      arrowTop: resolvedArrowTop,
+      arrowPointsDown: useTopPlacement,
+    };
   })();
-  const arrowLeft = spotlightHole
-    ? clampNumber(spotlightHole.x + spotlightHole.width / 2 - 17, 8, Math.max(8, width - 42))
-    : 8;
-  const arrowTop = spotlightHole ? clampNumber(spotlightHole.y - 42, 8, Math.max(8, height - 42)) : 8;
   const arrowTranslateY = arrowPulse.interpolate({
     inputRange: [0, 1],
     outputRange: [-3, 3],
@@ -111,7 +215,6 @@ export function TutorialOverlay() {
 
   const showSkip = canSkip && tutorialState.status === 'in-progress';
   const primaryLabel = getPrimaryLabel(visibleStep.id);
-  const prefersTopCardPlacement = visibleStep.id === 'voice_add_task';
 
   const onPrimaryPress = () => {
     if (visibleStep.id === 'finish') {
@@ -125,13 +228,33 @@ export function TutorialOverlay() {
   const swallowPress = () => undefined;
 
   return (
-    <View style={styles.root}>
+    <View
+      ref={overlayRef}
+      collapsable={false}
+      style={styles.root}
+      onLayout={(event) => {
+        const { width: nextWidth, height: nextHeight } = event.nativeEvent.layout;
+        setOverlaySize((previous) => {
+          if (Math.abs(previous.width - nextWidth) < 1 && Math.abs(previous.height - nextHeight) < 1) {
+            return previous;
+          }
+          return { width: nextWidth, height: nextHeight };
+        });
+        requestAnimationFrame(() => {
+          measureOverlayRect();
+        });
+      }}
+    >
       <View pointerEvents="none" style={StyleSheet.absoluteFill}>
-        <Svg pointerEvents="none" style={StyleSheet.absoluteFill} width={width} height={height}>
+        <Svg pointerEvents="none" style={StyleSheet.absoluteFill} width={overlayWidth} height={overlayHeight}>
           <Path
             fill={colors.overlay}
             fillRule="evenodd"
-            d={spotlightHole ? buildMaskPath(width, height, spotlightHole) : `M0 0 H${width} V${height} H0 Z`}
+            d={
+              spotlightHole
+                ? buildMaskPath(overlayWidth, overlayHeight, spotlightHole)
+                : `M0 0 H${overlayWidth} V${overlayHeight} H0 Z`
+            }
           />
         </Svg>
         {spotlightHole ? (
@@ -171,7 +294,10 @@ export function TutorialOverlay() {
                     blurRadius: 12,
                     opacity: 0.36,
                   }),
-                  transform: [{ translateY: arrowTranslateY }],
+                  transform: [
+                    { translateY: arrowTranslateY },
+                    { rotate: arrowPointsDown ? '0deg' : '180deg' },
+                  ],
                 },
               ]}
             >
@@ -184,7 +310,7 @@ export function TutorialOverlay() {
       {spotlightHole ? (
         <>
           <Pressable
-            style={[styles.blocker, { top: 0, left: 0, width, height: Math.max(0, spotlightHole.y) }]}
+            style={[styles.blocker, { top: 0, left: 0, width: overlayWidth, height: Math.max(0, spotlightHole.y) }]}
             onPress={swallowPress}
           />
           <Pressable
@@ -205,7 +331,7 @@ export function TutorialOverlay() {
               {
                 top: spotlightHole.y,
                 left: spotlightHole.x + spotlightHole.width,
-                width: Math.max(0, width - (spotlightHole.x + spotlightHole.width)),
+                width: Math.max(0, overlayWidth - (spotlightHole.x + spotlightHole.width)),
                 height: spotlightHole.height,
               },
             ]}
@@ -217,8 +343,8 @@ export function TutorialOverlay() {
               {
                 top: spotlightHole.y + spotlightHole.height,
                 left: 0,
-                width,
-                height: Math.max(0, height - (spotlightHole.y + spotlightHole.height)),
+                width: overlayWidth,
+                height: Math.max(0, overlayHeight - (spotlightHole.y + spotlightHole.height)),
               },
             ]}
             onPress={swallowPress}
@@ -231,26 +357,13 @@ export function TutorialOverlay() {
       <View
         accessibilityRole="summary"
         accessible
-        onLayout={(event) => {
-          const nextHeight = event.nativeEvent.layout.height;
-          setCardHeight((previous) => (Math.abs(previous - nextHeight) < 1 ? previous : nextHeight));
-        }}
         style={[
           styles.coachCard,
           {
-            top: (() => {
-              if (!prefersTopCardPlacement) {
-                return cardTop;
-              }
-              if (spotlightHole) {
-                const aboveTop = spotlightHole.y - cardHeight - 28;
-                if (aboveTop >= cardMinTop) {
-                  return clampNumber(aboveTop, cardMinTop, cardMaxTop);
-                }
-              }
-              return clampNumber(cardMinTop + spacing.xs, cardMinTop, cardMaxTop);
-            })(),
+            top: resolvedCardTop,
+            left: cardLeft,
             width: cardWidth,
+            height: cardHeight,
             borderColor: colors.border,
             backgroundColor: colors.surface,
           },
@@ -317,7 +430,6 @@ function createStyles(colors: ThemeColors) {
     },
     coachCard: {
       position: 'absolute',
-      alignSelf: 'center',
       borderRadius: radii.card,
       borderWidth: 1,
       padding: spacing.md,

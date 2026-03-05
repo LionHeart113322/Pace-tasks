@@ -23,6 +23,10 @@ function isWebPlatform(): boolean {
   return Platform.OS === 'web';
 }
 
+function normalizeProviderValue(value: unknown): string {
+  return typeof value === 'string' ? value.trim().toLowerCase() : '';
+}
+
 function withTimeout<T>(promise: Promise<T>, timeoutMs: number, timeoutMessage: string): Promise<T> {
   let timeoutId: ReturnType<typeof setTimeout> | undefined;
   const timeoutPromise = new Promise<never>((_, reject) => {
@@ -168,6 +172,22 @@ export async function getSupabaseAccessToken(): Promise<string | undefined> {
   return session?.access_token;
 }
 
+function isDuplicateEmailSignUpResult(data: {
+  session: Session | null;
+  user?: {
+    identities?: unknown;
+  } | null;
+}): boolean {
+  if (data.session) {
+    return false;
+  }
+
+  // Supabase can return a successful signUp response with an empty identities list
+  // when the email is already registered and obfuscation is enabled.
+  const identities = data.user?.identities;
+  return Array.isArray(identities) && identities.length === 0;
+}
+
 export async function signUpWithEmailPassword(input: {
   email: string;
   password: string;
@@ -179,6 +199,9 @@ export async function signUpWithEmailPassword(input: {
   });
   if (error) {
     throw error;
+  }
+  if (isDuplicateEmailSignUpResult(data)) {
+    throw new Error('An account already exists with this email.');
   }
   return {
     session: data.session,
@@ -354,6 +377,39 @@ export async function updateAccountPassword(nextPassword: string): Promise<void>
   if (error) {
     throw error;
   }
+}
+
+export function canSupabaseSessionChangePassword(session: Session | null): boolean {
+  if (!session?.user) {
+    return false;
+  }
+
+  const appMetadata = (session.user.app_metadata ?? {}) as {
+    provider?: unknown;
+    providers?: unknown;
+  };
+
+  const provider = normalizeProviderValue(appMetadata.provider);
+  const providers = new Set<string>();
+  if (provider) {
+    providers.add(provider);
+  }
+  if (Array.isArray(appMetadata.providers)) {
+    appMetadata.providers
+      .map((value) => normalizeProviderValue(value))
+      .filter((value) => value.length > 0)
+      .forEach((value) => providers.add(value));
+  }
+
+  if (providers.has('email')) {
+    return true;
+  }
+  if (providers.has('google')) {
+    return false;
+  }
+
+  // Default to allowing password changes when provider metadata is unavailable.
+  return true;
 }
 
 export function onSupabaseAuthStateChange(

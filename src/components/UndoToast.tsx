@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { Pressable, StyleSheet, Text, View } from 'react-native';
 import Svg, { Circle } from 'react-native-svg';
 
@@ -7,7 +7,7 @@ import { fontWeightFamily, radii, spacing, type ThemeColors, useAppTheme } from 
 
 type UndoToastProps = {
   visible: boolean;
-  timerKey: number;
+  expiresAtMs: number | null;
   label: string;
   fontFamily: string;
   durationMs?: number;
@@ -22,7 +22,7 @@ const RING_CIRCUMFERENCE = 2 * Math.PI * RING_RADIUS;
 
 export function UndoToast({
   visible,
-  timerKey,
+  expiresAtMs,
   label,
   fontFamily,
   durationMs = 10_000,
@@ -33,21 +33,30 @@ export function UndoToast({
   const styles = useMemo(() => createStyles(colors), [colors]);
   const [progress, setProgress] = useState(1);
   const [secondsLeft, setSecondsLeft] = useState(Math.ceil(durationMs / 1000));
+  const onUndoRef = useRef(onUndo);
+  const onExpireRef = useRef(onExpire);
 
   useEffect(() => {
-    if (!visible) {
+    onUndoRef.current = onUndo;
+  }, [onUndo]);
+
+  useEffect(() => {
+    onExpireRef.current = onExpire;
+  }, [onExpire]);
+
+  useEffect(() => {
+    if (!visible || !expiresAtMs) {
       setProgress(1);
       setSecondsLeft(Math.ceil(durationMs / 1000));
       return;
     }
 
-    const startAtMs = Date.now();
+    const safeDurationMs = Math.max(1, durationMs);
     let hasExpired = false;
     let timer: ReturnType<typeof setInterval> | undefined;
     const tick = () => {
-      const elapsed = Date.now() - startAtMs;
-      const remainingMs = Math.max(0, durationMs - elapsed);
-      setProgress(remainingMs / durationMs);
+      const remainingMs = Math.max(0, expiresAtMs - Date.now());
+      setProgress(Math.min(1, remainingMs / safeDurationMs));
       setSecondsLeft(Math.max(0, Math.ceil(remainingMs / 1000)));
 
       if (remainingMs <= 0 && !hasExpired) {
@@ -55,7 +64,7 @@ export function UndoToast({
         if (timer) {
           clearInterval(timer);
         }
-        onExpire();
+        onExpireRef.current();
       }
     };
 
@@ -66,7 +75,11 @@ export function UndoToast({
         clearInterval(timer);
       }
     };
-  }, [durationMs, onExpire, timerKey, visible]);
+  }, [durationMs, expiresAtMs, visible]);
+
+  const handleUndo = () => {
+    onUndoRef.current();
+  };
 
   if (!visible) {
     return null;
@@ -98,7 +111,7 @@ export function UndoToast({
               transform={`rotate(-90 ${RING_SIZE / 2} ${RING_SIZE / 2})`}
             />
           </Svg>
-          <Pressable onPress={onUndo} style={styles.undoButton}>
+          <Pressable onPress={handleUndo} style={styles.undoButton}>
             <Text style={[styles.undoButtonText, { fontFamily: fontWeightFamily(fontFamily, 'semiBold') }]}>
               Undo
             </Text>

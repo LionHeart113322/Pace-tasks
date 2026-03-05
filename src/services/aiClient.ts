@@ -1,9 +1,11 @@
 import { getSupabaseAccessToken, isSupabaseConfigured } from './supabase';
 
 const AI_FUNCTION_NAME = (process.env.EXPO_PUBLIC_AI_FUNCTION_NAME ?? 'ai-assistant').trim() || 'ai-assistant';
+const STT_FUNCTION_NAME = (process.env.EXPO_PUBLIC_STT_FUNCTION_NAME ?? 'speech-to-text').trim() || 'speech-to-text';
 const SUPABASE_URL = (process.env.EXPO_PUBLIC_SUPABASE_URL ?? '').trim().replace(/\/+$/, '');
 const SUPABASE_ANON_KEY = (process.env.EXPO_PUBLIC_SUPABASE_ANON_KEY ?? '').trim();
 const AI_REQUEST_TIMEOUT_MS = 12_000;
+const STT_REQUEST_TIMEOUT_MS = 15_000;
 
 export type AiAction = 'hint' | 'chat' | 'voice-command';
 
@@ -38,11 +40,11 @@ function isJsonObject(value: unknown): value is JsonObject {
   return Boolean(value) && typeof value === 'object' && !Array.isArray(value);
 }
 
-function buildFunctionUrl(): string {
+function buildFunctionUrl(functionName?: string): string {
   if (!SUPABASE_URL) {
     throw new AiRequestError('Supabase URL is missing.');
   }
-  return `${SUPABASE_URL}/functions/v1/${AI_FUNCTION_NAME}`;
+  return `${SUPABASE_URL}/functions/v1/${functionName ?? AI_FUNCTION_NAME}`;
 }
 
 async function readJsonObject(response: Response): Promise<JsonObject | undefined> {
@@ -113,4 +115,40 @@ export async function callAiAssistant(action: AiAction, payload: JsonObject): Pr
   }
 
   return responsePayload ?? {};
+}
+
+export async function callSpeechToText(audioBase64: string, encoding = 'WEBM_OPUS', sampleRate = 48000): Promise<string> {
+  if (!isSupabaseConfigured()) {
+    throw new AiRequestError('Supabase client config is missing.');
+  }
+
+  const requestUrl = buildFunctionUrl(STT_FUNCTION_NAME);
+  const headers = await buildHeaders();
+  const response = await withTimeout(
+    fetch(requestUrl, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({
+        audio: audioBase64,
+        encoding,
+        sampleRate,
+      }),
+    }),
+    STT_REQUEST_TIMEOUT_MS,
+    'Speech-to-text request timed out.'
+  );
+
+  const responsePayload = await readJsonObject(response);
+  if (!response.ok) {
+    throw new AiRequestError(getErrorMessage(response.status, responsePayload), response.status);
+  }
+
+  const transcript = typeof responsePayload?.transcript === 'string' ? responsePayload.transcript.trim() : '';
+  if (!transcript && responsePayload?.error) {
+    throw new AiRequestError(
+      typeof responsePayload.error === 'string' ? responsePayload.error : 'No speech detected.'
+    );
+  }
+
+  return transcript;
 }

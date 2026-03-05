@@ -1,0 +1,6 @@
+
+> reminder-ai-proxy@1.0.0 security:validate:prod-env
+> node ./scripts/validate-production-env.mjs
+
+Backend production environment validation passed.
+

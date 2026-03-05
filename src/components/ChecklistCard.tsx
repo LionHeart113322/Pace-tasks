@@ -63,6 +63,8 @@ export function ChecklistCard({
               isUncompleted && styles.stateTextDanger,
               { fontFamily: fontWeightFamily(fontFamily, 'semiBold') },
             ]}
+            numberOfLines={2}
+            ellipsizeMode="tail"
           >
             {title}
           </Text>
@@ -166,11 +168,14 @@ function createStyles(colors: ThemeColors) {
     },
     content: {
       flex: 1,
+      minWidth: 0,
       alignItems: 'center',
       justifyContent: 'center',
-      paddingRight: 0,
+      paddingRight: spacing.xs,
     },
     title: {
+      width: '100%',
+      flexShrink: 1,
       fontSize: 23,
       lineHeight: 28,
       color: colors.textPrimary,
@@ -212,6 +217,7 @@ function createStyles(colors: ThemeColors) {
       marginLeft: spacing.sm,
       paddingHorizontal: spacing.xs,
       paddingVertical: spacing.xs / 2,
+      flexShrink: 0,
       alignItems: 'center',
       justifyContent: 'center',
     },

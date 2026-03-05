@@ -109,6 +109,47 @@ function detectMode(message: string, mode: ChatMode): ChatMode {
   return mode;
 }
 
+function isFallbackModel(value: unknown): boolean {
+  return cleanText(value, 24).toLowerCase() === 'fallback';
+}
+
+function shouldRethrowAiError(error: unknown): boolean {
+  return error instanceof AiRequestError;
+}
+
+async function requestHint(payload: {
+  taskTitle: string;
+  taskType?: TaskType;
+  taskDateISO?: string;
+}): Promise<string | undefined> {
+  const response = await callAiAssistant(
+    'hint',
+    compactPayload({
+      taskTitle: payload.taskTitle,
+      taskType: payload.taskType,
+      taskDateISO: payload.taskDateISO,
+    })
+  );
+
+  if (isFallbackModel(response.model)) {
+    const errorMessage = cleanText(response.error, 320);
+    throw new AiRequestError(errorMessage || 'AI service is currently unavailable. Please try again.');
+  }
+
+  // Supabase edge function returns "hint"; keep "reply" for backward compatibility.
+  const hint = cleanText(response.hint, MAX_REPLY_LENGTH);
+  if (hint) {
+    return hint;
+  }
+
+  const reply = cleanText(response.reply, MAX_REPLY_LENGTH);
+  if (reply) {
+    return reply;
+  }
+
+  throw new AiRequestError('AI response did not include hint text.');
+}
+
 async function requestChat(payload: {
   taskTitle: string;
   message: string;
@@ -129,8 +170,17 @@ async function requestChat(payload: {
     })
   );
 
+  if (isFallbackModel(response.model)) {
+    const errorMessage = cleanText(response.error, 320);
+    throw new AiRequestError(errorMessage || 'AI service is currently unavailable. Please try again.');
+  }
+
   const reply = cleanText(response.reply, MAX_REPLY_LENGTH);
-  return reply || undefined;
+  if (reply) {
+    return reply;
+  }
+
+  throw new AiRequestError('AI response did not include reply text.');
 }
 
 function buildHintFallback(taskTitle: string): string {
@@ -209,18 +259,16 @@ export async function fetchEasyStartHint(request: EasyHintRequest): Promise<stri
   }
 
   try {
-    const reply = await requestChat({
+    const reply = await requestHint({
       taskTitle,
       taskType: request.taskType,
       taskDateISO: toValidDateISO(request.taskDateISO),
-      message: 'Give exactly one short sentence with the easiest first step under 30 seconds. No extra text.',
-      mode: 'task',
     });
     if (reply) {
       return firstSentence(reply);
     }
   } catch (error) {
-    if (isProRequiredError(error)) {
+    if (isProRequiredError(error) || shouldRethrowAiError(error)) {
       throw error;
     }
     // Use fallback text below.
@@ -252,7 +300,7 @@ export async function fetchPlaceholderAiReply(input: ChatReplyRequest): Promise<
       return reply;
     }
   } catch (error) {
-    if (isProRequiredError(error)) {
+    if (isProRequiredError(error) || shouldRethrowAiError(error)) {
       throw error;
     }
     // Use fallback text below.
@@ -277,7 +325,7 @@ export async function fetchDaySketchSummary(request: DaySketchSummaryRequest): P
       return reply;
     }
   } catch (error) {
-    if (isProRequiredError(error)) {
+    if (isProRequiredError(error) || shouldRethrowAiError(error)) {
       throw error;
     }
     // Use fallback text below.
@@ -300,7 +348,7 @@ export async function fetchWeekSketchSummary(request: WeekSketchSummaryRequest):
       return reply;
     }
   } catch (error) {
-    if (isProRequiredError(error)) {
+    if (isProRequiredError(error) || shouldRethrowAiError(error)) {
       throw error;
     }
     // Use fallback text below.

@@ -1,0 +1,12 @@
+{
+  "permissions": {
+    "allow": [
+      "Bash(xargs ls -lh)",
+      "Bash(node -e \":*)",
+      "Bash(npx tsc --noEmit)",
+      "Bash(sox --version)",
+      "Bash(ffmpeg -version)",
+      "Bash(node --version)"
+    ]
+  }
+}

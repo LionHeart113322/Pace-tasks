@@ -1,0 +1,4 @@
+Android manifest security check passed.
+Manifest: C:\Users\simon\Desktop\reminder app tasks\android\app\build\intermediates\merged_manifest\release\processReleaseMainManifest\AndroidManifest.xml
+Permissions: 30
+

@@ -2,6 +2,7 @@ import React, { useMemo, useState } from 'react';
 import { Alert, Pressable, StyleSheet, Text, TextInput, View } from 'react-native';
 import { SafeAreaView } from 'react-native-safe-area-context';
 
+import { AUTH_EMAIL_MAX_LENGTH, AUTH_PASSWORD_MAX_LENGTH } from '../constants/inputLimits';
 import { signInWithEmailPassword, signInWithGoogle, signUpWithEmailPassword } from '../services/supabase';
 import { useAppStore } from '../store/AppStore';
 import { fontWeightFamily, radii, spacing, type ThemeColors, useAppTheme } from '../theme/theme';
@@ -14,7 +15,7 @@ function parseAuthError(error: unknown): string {
     if (lowered.includes('invalid login credentials')) {
       return 'Incorrect email or password.';
     }
-    if (lowered.includes('already registered')) {
+    if (lowered.includes('already registered') || lowered.includes('already exists')) {
       return 'An account already exists with this email.';
     }
     return error.message.replace(/supabase/gi, 'account');
@@ -30,6 +31,7 @@ export function AuthOnboardingScreen() {
   const [mode, setMode] = useState<AuthMode>('sign-in');
   const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
+  const [errorMessage, setErrorMessage] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
 
   const title = mode === 'sign-in' ? 'Welcome back' : 'Create your account';
@@ -45,6 +47,7 @@ export function AuthOnboardingScreen() {
       return;
     }
 
+    setErrorMessage(null);
     setBusy(true);
     try {
       if (mode === 'sign-in') {
@@ -53,18 +56,19 @@ export function AuthOnboardingScreen() {
         await signUpWithEmailPassword({ email: trimmedEmail, password });
       }
     } catch (error) {
-      Alert.alert(mode === 'sign-in' ? 'Sign in failed' : 'Create account failed', parseAuthError(error));
+      setErrorMessage(parseAuthError(error));
     } finally {
       setBusy(false);
     }
   };
 
   const submitGoogle = async () => {
+    setErrorMessage(null);
     setBusy(true);
     try {
       await signInWithGoogle();
     } catch (error) {
-      Alert.alert('Google sign in failed', parseAuthError(error));
+      setErrorMessage(parseAuthError(error));
     } finally {
       setBusy(false);
     }
@@ -79,23 +83,35 @@ export function AuthOnboardingScreen() {
         <View style={styles.formCard}>
           <TextInput
             value={email}
-            onChangeText={setEmail}
+            onChangeText={(value) => {
+              setEmail(value);
+              if (errorMessage) {
+                setErrorMessage(null);
+              }
+            }}
             editable={!busy}
             keyboardType="email-address"
             autoCapitalize="none"
             autoCorrect={false}
             placeholder="Email"
+            maxLength={AUTH_EMAIL_MAX_LENGTH}
             placeholderTextColor={colors.textSecondary}
             style={[styles.input, { fontFamily }]}
           />
           <TextInput
             value={password}
-            onChangeText={setPassword}
+            onChangeText={(value) => {
+              setPassword(value);
+              if (errorMessage) {
+                setErrorMessage(null);
+              }
+            }}
             editable={!busy}
             secureTextEntry
             autoCapitalize="none"
             autoCorrect={false}
             placeholder="Password"
+            maxLength={AUTH_PASSWORD_MAX_LENGTH}
             placeholderTextColor={colors.textSecondary}
             style={[styles.input, { fontFamily }]}
           />
@@ -111,11 +127,14 @@ export function AuthOnboardingScreen() {
               Continue with Google
             </Text>
           </Pressable>
+
+          {errorMessage ? <Text style={[styles.errorText, { fontFamily }]}>{errorMessage}</Text> : null}
         </View>
 
         <Pressable
           onPress={() => {
             setMode((previous) => (previous === 'sign-in' ? 'create-account' : 'sign-in'));
+            setErrorMessage(null);
           }}
           disabled={busy}
           style={styles.switchModeButton}
@@ -203,6 +222,12 @@ function createStyles(colors: ThemeColors) {
     switchModeText: {
       color: colors.accent,
       fontSize: 14,
+    },
+    errorText: {
+      color: colors.danger,
+      fontSize: 13,
+      textAlign: 'center',
+      marginTop: 2,
     },
   });
 }

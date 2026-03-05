@@ -1,45 +1,11 @@
-import { PermissionsAndroid, Platform } from 'react-native';
+import { Platform } from 'react-native';
+import { Audio } from 'expo-av';
 
 import type { CheckinTime, TaskType } from '../types/models';
 import { addDays, formatTime, isValidDateISO, parseDateISO, toDateISO } from '../utils/date';
-import { callAiAssistant } from './aiClient';
+import { callAiAssistant, callSpeechToText } from './aiClient';
 
-const MIN_VOICE_LISTEN_MS = 10_000;
-const VOICE_RESTART_DELAY_MS = 120;
-const RETRYABLE_SPEECH_ERRORS = new Set(['no-speech', 'aborted', 'network', '']);
-
-type SpeechRecognitionLike = {
-  lang: string;
-  interimResults: boolean;
-  maxAlternatives: number;
-  continuous: boolean;
-  onresult: ((event: unknown) => void) | null;
-  onerror: ((event: unknown) => void) | null;
-  onend: (() => void) | null;
-  start: () => void;
-  stop: () => void;
-};
-
-type SpeechRecognitionCtor = new () => SpeechRecognitionLike;
-
-type NativeVoiceResultsEvent = { value?: string[] };
-type NativeVoiceErrorEvent = {
-  error?: string | { code?: string; message?: string };
-};
-type NativeVoiceModule = {
-  start: (locale: string) => Promise<unknown> | unknown;
-  stop: () => Promise<unknown> | unknown;
-  cancel: () => Promise<unknown> | unknown;
-  destroy: () => Promise<unknown> | unknown;
-  removeAllListeners: () => void;
-  isAvailable?: () => Promise<boolean> | boolean;
-  onSpeechResults?: ((event: NativeVoiceResultsEvent) => void) | null;
-  onSpeechPartialResults?: ((event: NativeVoiceResultsEvent) => void) | null;
-  onSpeechError?: ((event: NativeVoiceErrorEvent) => void) | null;
-  onSpeechEnd?: (() => void) | null;
-};
-
-let cachedNativeVoiceModule: NativeVoiceModule | null | undefined;
+const RECORDING_DURATION_MS = 10_000;
 
 export type VoiceCaptureErrorCode =
   | 'not-allowed'
@@ -95,6 +61,251 @@ type VoiceTaskInterpretRequest = {
   tasks: VoiceTaskCandidate[];
 };
 
+type CaptureVoiceTranscriptOptions = {
+  signal?: AbortSignal;
+};
+
+async function recordWebAudio(signal?: AbortSignal): Promise<string> {
+  const mediaDevices = globalThis.navigator?.mediaDevices;
+  if (!mediaDevices || typeof mediaDevices.getUserMedia !== 'function') {
+    throw new VoiceCaptureError('Voice recognition is unavailable on this device.', 'unavailable');
+  }
+
+  let stream: MediaStream;
+  try {
+    stream = await mediaDevices.getUserMedia({ audio: true });
+  } catch (error) {
+    const maybeError = error as { name?: string; message?: string };
+    const name = typeof maybeError.name === 'string' ? maybeError.name : '';
+    if (name === 'NotAllowedError' || name === 'SecurityError') {
+      throw new VoiceCaptureError('Microphone permission was denied.', 'not-allowed', name);
+    }
+    if (name === 'NotFoundError' || name === 'NotReadableError' || name === 'AbortError') {
+      throw new VoiceCaptureError('Microphone is unavailable on this device.', 'audio-capture', name);
+    }
+    throw new VoiceCaptureError('Could not access microphone.', 'unknown', name);
+  }
+
+  if (signal?.aborted) {
+    stream.getTracks().forEach((t) => t.stop());
+    throw new VoiceCaptureError('Voice capture was cancelled.', 'aborted', 'aborted');
+  }
+
+  return new Promise<string>((resolve, reject) => {
+    const recorder = new MediaRecorder(stream, { mimeType: 'audio/webm;codecs=opus' });
+    const chunks: Blob[] = [];
+    let settled = false;
+
+    const cleanup = () => {
+      stream.getTracks().forEach((t) => t.stop());
+      if (signal) {
+        signal.removeEventListener('abort', handleAbort);
+      }
+    };
+
+    const handleAbort = () => {
+      if (settled) return;
+      settled = true;
+      try { recorder.stop(); } catch { /* ignore */ }
+      cleanup();
+      reject(new VoiceCaptureError('Voice capture was cancelled.', 'aborted', 'aborted'));
+    };
+
+    if (signal) {
+      signal.addEventListener('abort', handleAbort, { once: true });
+    }
+
+    recorder.ondataavailable = (event) => {
+      if (event.data.size > 0) {
+        chunks.push(event.data);
+      }
+    };
+
+    recorder.onstop = async () => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+
+      if (chunks.length === 0) {
+        reject(new VoiceCaptureError('No audio was recorded.', 'no-speech'));
+        return;
+      }
+
+      try {
+        const blob = new Blob(chunks, { type: 'audio/webm' });
+        const arrayBuffer = await blob.arrayBuffer();
+        const uint8 = new Uint8Array(arrayBuffer);
+        let binary = '';
+        for (let i = 0; i < uint8.length; i++) {
+          binary += String.fromCharCode(uint8[i]);
+        }
+        const base64 = btoa(binary);
+        resolve(base64);
+      } catch (err) {
+        reject(new VoiceCaptureError('Failed to process audio recording.', 'unknown'));
+      }
+    };
+
+    recorder.onerror = () => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      reject(new VoiceCaptureError('Audio recording failed.', 'audio-capture'));
+    };
+
+    recorder.start();
+    setTimeout(() => {
+      if (!settled && recorder.state === 'recording') {
+        recorder.stop();
+      }
+    }, RECORDING_DURATION_MS);
+  });
+}
+
+async function recordNativeAudio(signal?: AbortSignal): Promise<{ base64: string; encoding: string; sampleRate: number }> {
+  const permissionResponse = await Audio.requestPermissionsAsync();
+  if (!permissionResponse.granted) {
+    throw new VoiceCaptureError('Microphone permission was denied.', 'not-allowed');
+  }
+
+  if (signal?.aborted) {
+    throw new VoiceCaptureError('Voice capture was cancelled.', 'aborted', 'aborted');
+  }
+
+  await Audio.setAudioModeAsync({
+    allowsRecordingIOS: true,
+    playsInSilentModeIOS: true,
+  });
+
+  const recording = new Audio.Recording();
+  try {
+    await recording.prepareToRecordAsync({
+      android: {
+        extension: '.webm',
+        outputFormat: 2, // MPEG_4 — expo-av maps this to webm on supported devices
+        audioEncoder: 6, // AAC — will be opus in webm container when available
+        sampleRate: 48000,
+        numberOfChannels: 1,
+        bitRate: 64000,
+      },
+      ios: {
+        extension: '.m4a',
+        outputFormat: 'aac',
+        audioQuality: 96, // Audio.IOSAudioQuality.MEDIUM
+        sampleRate: 44100,
+        numberOfChannels: 1,
+        bitRate: 64000,
+      },
+      web: {},
+    });
+    await recording.startAsync();
+  } catch (error) {
+    throw new VoiceCaptureError('Could not start audio recording.', 'start-failed');
+  }
+
+  // Set up abort handler
+  let aborted = false;
+  const handleAbort = async () => {
+    aborted = true;
+    try { await recording.stopAndUnloadAsync(); } catch { /* ignore */ }
+  };
+  if (signal) {
+    signal.addEventListener('abort', handleAbort, { once: true });
+  }
+
+  // Wait for recording duration
+  await new Promise<void>((resolve) => setTimeout(resolve, RECORDING_DURATION_MS));
+
+  if (signal) {
+    signal.removeEventListener('abort', handleAbort);
+  }
+
+  if (aborted) {
+    throw new VoiceCaptureError('Voice capture was cancelled.', 'aborted', 'aborted');
+  }
+
+  try {
+    await recording.stopAndUnloadAsync();
+  } catch {
+    throw new VoiceCaptureError('Failed to stop audio recording.', 'audio-capture');
+  }
+
+  await Audio.setAudioModeAsync({
+    allowsRecordingIOS: false,
+  });
+
+  const uri = recording.getURI();
+  if (!uri) {
+    throw new VoiceCaptureError('No audio file was produced.', 'no-speech');
+  }
+
+  try {
+    const response = await fetch(uri);
+    const blob = await response.blob();
+    const base64 = await new Promise<string>((resolve, reject) => {
+      const reader = new FileReader();
+      reader.onloadend = () => {
+        const dataUrl = reader.result as string;
+        // Strip the data URI prefix (e.g. "data:audio/webm;base64,")
+        const base64Data = dataUrl.split(',')[1] ?? '';
+        resolve(base64Data);
+      };
+      reader.onerror = () => reject(new Error('Failed to read audio file.'));
+      reader.readAsDataURL(blob);
+    });
+
+    const isIOS = Platform.OS === 'ios';
+    return {
+      base64,
+      encoding: isIOS ? 'MP3' : 'WEBM_OPUS',
+      sampleRate: isIOS ? 44100 : 48000,
+    };
+  } catch {
+    throw new VoiceCaptureError('Failed to read audio recording.', 'unknown');
+  }
+}
+
+export function isVoiceCaptureSupported(): boolean {
+  if (Platform.OS === 'web') {
+    return typeof globalThis.MediaRecorder !== 'undefined';
+  }
+  return true; // expo-av is always available on native
+}
+
+export async function captureVoiceTranscript(options?: CaptureVoiceTranscriptOptions): Promise<string> {
+  const { signal } = options ?? {};
+
+  let audioBase64: string;
+  let encoding = 'WEBM_OPUS';
+  let sampleRate = 48000;
+
+  if (Platform.OS === 'web') {
+    audioBase64 = await recordWebAudio(signal);
+  } else {
+    const result = await recordNativeAudio(signal);
+    audioBase64 = result.base64;
+    encoding = result.encoding;
+    sampleRate = result.sampleRate;
+  }
+
+  try {
+    const transcript = await callSpeechToText(audioBase64, encoding, sampleRate);
+    if (!transcript) {
+      throw new VoiceCaptureError('No speech was detected.', 'no-speech');
+    }
+    return transcript;
+  } catch (error) {
+    if (error instanceof VoiceCaptureError) {
+      throw error;
+    }
+    const message = error instanceof Error ? error.message : 'Speech-to-text failed.';
+    if (message.toLowerCase().includes('timed out')) {
+      throw new VoiceCaptureError(message, 'network');
+    }
+    throw new VoiceCaptureError(message, 'unknown');
+  }
+}
+
 const ADD_ACTION_VERBS_SOURCE = 'add|create|new|make|schedule|plan|set\\s+up|track';
 const ADD_ACTION_VERBS_REGEX = new RegExp(`\\b(?:${ADD_ACTION_VERBS_SOURCE})\\b`, 'i');
 const ADD_SOFT_PHRASES_REGEX =
@@ -147,527 +358,7 @@ function normalizeVoiceText(value: string): string {
   return value.trim().replace(/\s+/g, ' ');
 }
 
-function getSpeechRecognitionCtor(): SpeechRecognitionCtor | undefined {
-  const speechGlobal = globalThis as {
-    SpeechRecognition?: SpeechRecognitionCtor;
-    webkitSpeechRecognition?: SpeechRecognitionCtor;
-  };
 
-  return speechGlobal.SpeechRecognition ?? speechGlobal.webkitSpeechRecognition;
-}
-
-function getNativeVoiceModule(): NativeVoiceModule | undefined {
-  if (Platform.OS === 'web') {
-    return undefined;
-  }
-
-  if (cachedNativeVoiceModule !== undefined) {
-    return cachedNativeVoiceModule ?? undefined;
-  }
-
-  try {
-    const loaded = require('@react-native-voice/voice') as { default?: NativeVoiceModule } | NativeVoiceModule;
-    const module = ('default' in loaded ? loaded.default : loaded) as NativeVoiceModule | undefined;
-    cachedNativeVoiceModule = module ?? null;
-  } catch {
-    cachedNativeVoiceModule = null;
-  }
-
-  return cachedNativeVoiceModule ?? undefined;
-}
-
-function extractTranscriptFromResultEvent(event: unknown): string {
-  const maybeEvent = event as {
-    results?: ArrayLike<ArrayLike<{ transcript?: string }>>;
-  };
-  const transcript = maybeEvent.results?.[0]?.[0]?.transcript;
-  return typeof transcript === 'string' ? normalizeVoiceText(transcript) : '';
-}
-
-function normalizeVoiceErrorCode(rawCode: string): VoiceCaptureErrorCode {
-  if (
-    rawCode === 'not-allowed' ||
-    rawCode === 'service-not-allowed' ||
-    rawCode === 'audio-capture' ||
-    rawCode === 'no-speech' ||
-    rawCode === 'aborted' ||
-    rawCode === 'network' ||
-    rawCode === 'start-failed' ||
-    rawCode === 'unavailable'
-  ) {
-    return rawCode;
-  }
-  return 'unknown';
-}
-
-function parseNativeVoiceError(event: NativeVoiceErrorEvent): { code: VoiceCaptureErrorCode; rawCode?: string; message?: string } {
-  const raw = event.error;
-  if (typeof raw === 'string') {
-    const normalized = raw.trim().toLowerCase();
-    if (normalized.includes('permission') || normalized.includes('not allowed') || normalized.includes('not-allowed')) {
-      return { code: 'not-allowed', rawCode: raw, message: raw };
-    }
-    if (normalized.includes('audio-capture') || normalized.includes('microphone')) {
-      return { code: 'audio-capture', rawCode: raw, message: raw };
-    }
-    if (normalized.includes('network')) {
-      return { code: 'network', rawCode: raw, message: raw };
-    }
-    if (normalized.includes('aborted') || normalized.includes('cancel')) {
-      return { code: 'aborted', rawCode: raw, message: raw };
-    }
-    if (normalized.includes('no match') || normalized.includes('no speech')) {
-      return { code: 'no-speech', rawCode: raw, message: raw };
-    }
-    return { code: 'unknown', rawCode: raw, message: raw };
-  }
-
-  const rawCode = typeof raw?.code === 'string' ? raw.code.trim().toLowerCase() : '';
-  const rawMessage = typeof raw?.message === 'string' ? raw.message.trim() : undefined;
-
-  return {
-    code: normalizeVoiceErrorCode(rawCode),
-    rawCode: rawCode || undefined,
-    message: rawMessage,
-  };
-}
-
-async function ensureWebMicrophoneAvailable(): Promise<void> {
-  if (Platform.OS !== 'web') {
-    return;
-  }
-
-  const mediaDevices = globalThis.navigator?.mediaDevices;
-  if (!mediaDevices || typeof mediaDevices.getUserMedia !== 'function') {
-    throw new VoiceCaptureError('Voice recognition is unavailable on this device.', 'unavailable');
-  }
-
-  try {
-    const stream = await mediaDevices.getUserMedia({ audio: true });
-    stream.getTracks().forEach((track) => {
-      track.stop();
-    });
-  } catch (error) {
-    const maybeError = error as { name?: string; message?: string };
-    const name = typeof maybeError.name === 'string' ? maybeError.name : '';
-    const message = typeof maybeError.message === 'string' ? maybeError.message : undefined;
-
-    if (name === 'NotAllowedError' || name === 'SecurityError') {
-      throw new VoiceCaptureError('Microphone permission was denied.', 'not-allowed', name);
-    }
-
-    if (name === 'NotFoundError' || name === 'NotReadableError' || name === 'AbortError') {
-      throw new VoiceCaptureError('Microphone is unavailable on this device.', 'audio-capture', name);
-    }
-
-    throw new VoiceCaptureError('Could not capture your voice command.', 'unknown', message ?? name);
-  }
-}
-
-async function ensureNativeMicrophonePermission(): Promise<void> {
-  if (Platform.OS !== 'android') {
-    return;
-  }
-
-  const permission = PermissionsAndroid.PERMISSIONS.RECORD_AUDIO;
-  const hasPermission = await PermissionsAndroid.check(permission);
-  if (hasPermission) {
-    return;
-  }
-
-  const grantResult = await PermissionsAndroid.request(permission);
-  if (grantResult !== PermissionsAndroid.RESULTS.GRANTED) {
-    throw new VoiceCaptureError('Microphone permission was denied.', 'not-allowed', grantResult);
-  }
-}
-
-type CaptureVoiceTranscriptOptions = {
-  signal?: AbortSignal;
-};
-
-function captureWebVoiceTranscript(options?: CaptureVoiceTranscriptOptions): Promise<string> {
-  const { signal } = options ?? {};
-  const RecognitionCtor = getSpeechRecognitionCtor();
-  if (!RecognitionCtor) {
-    return Promise.reject(new VoiceCaptureError('Voice recognition is unavailable on this device.', 'unavailable'));
-  }
-  if (signal?.aborted) {
-    return Promise.reject(new VoiceCaptureError('Voice capture was cancelled.', 'aborted', 'aborted'));
-  }
-
-  return new Promise((resolve, reject) => {
-    const recognition = new RecognitionCtor();
-    let settled = false;
-    let silenceTimedOut = false;
-    let restartTimer: ReturnType<typeof setTimeout> | undefined;
-    let lastRetryableErrorCode: VoiceCaptureErrorCode | undefined;
-    let lastRetryableRawCode: string | undefined;
-    const listenDeadlineMs = Date.now() + MIN_VOICE_LISTEN_MS;
-
-    const hasReachedListenDeadline = () => Date.now() >= listenDeadlineMs;
-
-    const cleanup = () => {
-      if (restartTimer) {
-        clearTimeout(restartTimer);
-      }
-      clearTimeout(silenceTimeout);
-      if (signal) {
-        signal.removeEventListener('abort', handleAbort);
-      }
-      recognition.onresult = null;
-      recognition.onerror = null;
-      recognition.onend = null;
-    };
-
-    const resolveOnce = (value: string) => {
-      if (settled) {
-        return;
-      }
-      settled = true;
-      cleanup();
-      resolve(value);
-    };
-
-    const rejectOnce = (error: Error) => {
-      if (settled) {
-        return;
-      }
-      settled = true;
-      cleanup();
-      reject(error);
-    };
-
-    const rejectVoiceError = (message: string, code: VoiceCaptureErrorCode, rawCode?: string) => {
-      rejectOnce(new VoiceCaptureError(message, code, rawCode));
-    };
-
-    const scheduleRestart = () => {
-      if (settled || silenceTimedOut) {
-        return;
-      }
-      if (restartTimer) {
-        clearTimeout(restartTimer);
-      }
-      restartTimer = setTimeout(() => {
-        if (settled || silenceTimedOut) {
-          return;
-        }
-        try {
-          recognition.start();
-        } catch {
-          if (hasReachedListenDeadline()) {
-            rejectVoiceError(
-              'Could not start voice recognition.',
-              'start-failed',
-              lastRetryableRawCode ?? lastRetryableErrorCode
-            );
-            return;
-          }
-          lastRetryableErrorCode = 'start-failed';
-          lastRetryableRawCode = 'start-failed';
-          scheduleRestart();
-        }
-      }, VOICE_RESTART_DELAY_MS);
-    };
-
-    const silenceTimeout = setTimeout(() => {
-      if (settled) {
-        return;
-      }
-      silenceTimedOut = true;
-      try {
-        recognition.stop();
-      } catch {
-        rejectVoiceError(
-          'No speech was detected.',
-          lastRetryableErrorCode ?? 'no-speech',
-          lastRetryableRawCode
-        );
-      }
-    }, MIN_VOICE_LISTEN_MS);
-    const handleAbort = () => {
-      try {
-        recognition.stop();
-      } catch {
-        // Ignore stop errors when aborting.
-      }
-      rejectVoiceError('Voice capture was cancelled.', 'aborted', 'aborted');
-    };
-    if (signal) {
-      signal.addEventListener('abort', handleAbort, { once: true });
-    }
-
-    recognition.lang = 'en-US';
-    recognition.interimResults = false;
-    recognition.maxAlternatives = 1;
-    recognition.continuous = false;
-    recognition.onresult = (event) => {
-      const transcript = extractTranscriptFromResultEvent(event);
-      if (transcript.length > 0) {
-        resolveOnce(transcript);
-        try {
-          recognition.stop();
-        } catch {
-          // Ignore stop errors after resolution.
-        }
-      }
-    };
-    recognition.onerror = (event) => {
-      const maybeError = event as { error?: string };
-      const rawErrorCode = typeof maybeError.error === 'string' ? maybeError.error.trim() : '';
-      const errorCode = normalizeVoiceErrorCode(rawErrorCode);
-      if (errorCode === 'not-allowed' || errorCode === 'service-not-allowed') {
-        rejectVoiceError('Microphone permission was denied.', errorCode, rawErrorCode);
-        return;
-      }
-      if (errorCode === 'audio-capture') {
-        if (!silenceTimedOut && !hasReachedListenDeadline()) {
-          lastRetryableErrorCode = errorCode;
-          lastRetryableRawCode = rawErrorCode || undefined;
-          scheduleRestart();
-          return;
-        }
-        rejectVoiceError('Microphone is unavailable on this device.', errorCode, rawErrorCode);
-        return;
-      }
-      if (!silenceTimedOut && !hasReachedListenDeadline()) {
-        lastRetryableErrorCode = errorCode;
-        lastRetryableRawCode = rawErrorCode || undefined;
-        scheduleRestart();
-        return;
-      }
-      if (RETRYABLE_SPEECH_ERRORS.has(rawErrorCode)) {
-        rejectVoiceError('No speech was detected.', errorCode, rawErrorCode);
-        return;
-      }
-      rejectVoiceError('Could not capture your voice command.', errorCode, rawErrorCode);
-    };
-    recognition.onend = () => {
-      if (!settled) {
-        if (silenceTimedOut) {
-          rejectVoiceError(
-            'No speech was detected.',
-            lastRetryableErrorCode ?? 'no-speech',
-            lastRetryableRawCode
-          );
-          return;
-        }
-        scheduleRestart();
-      }
-    };
-
-    try {
-      recognition.start();
-    } catch {
-      lastRetryableErrorCode = 'start-failed';
-      lastRetryableRawCode = 'start-failed';
-      scheduleRestart();
-    }
-  });
-}
-
-async function captureNativeVoiceTranscript(options?: CaptureVoiceTranscriptOptions): Promise<string> {
-  const { signal } = options ?? {};
-  const nativeVoice = getNativeVoiceModule();
-  if (!nativeVoice) {
-    throw new VoiceCaptureError('Voice recognition is unavailable on this device.', 'unavailable');
-  }
-  if (signal?.aborted) {
-    throw new VoiceCaptureError('Voice capture was cancelled.', 'aborted', 'aborted');
-  }
-
-  await ensureNativeMicrophonePermission();
-
-  return new Promise((resolve, reject) => {
-    let settled = false;
-    let silenceTimedOut = false;
-    let restartTimer: ReturnType<typeof setTimeout> | undefined;
-    let isStarting = false;
-    let lastRetryableErrorCode: VoiceCaptureErrorCode | undefined;
-    let lastRetryableRawCode: string | undefined;
-    const listenDeadlineMs = Date.now() + MIN_VOICE_LISTEN_MS;
-
-    const hasReachedListenDeadline = () => Date.now() >= listenDeadlineMs;
-
-    const clearVoiceHandlers = () => {
-      nativeVoice.onSpeechResults = null;
-      nativeVoice.onSpeechPartialResults = null;
-      nativeVoice.onSpeechError = null;
-      nativeVoice.onSpeechEnd = null;
-    };
-
-    const shutdownVoice = async () => {
-      try {
-        await nativeVoice.stop();
-      } catch {
-        // Ignore shutdown errors.
-      }
-      try {
-        await nativeVoice.cancel();
-      } catch {
-        // Ignore shutdown errors.
-      }
-      try {
-        await nativeVoice.destroy();
-      } catch {
-        // Ignore shutdown errors.
-      }
-      try {
-        nativeVoice.removeAllListeners();
-      } catch {
-        // Ignore listener cleanup errors.
-      }
-    };
-
-    const cleanup = () => {
-      if (restartTimer) {
-        clearTimeout(restartTimer);
-      }
-      clearTimeout(silenceTimeout);
-      if (signal) {
-        signal.removeEventListener('abort', handleAbort);
-      }
-      clearVoiceHandlers();
-      void shutdownVoice();
-    };
-
-    const resolveOnce = (value: string) => {
-      if (settled) {
-        return;
-      }
-      settled = true;
-      cleanup();
-      resolve(value);
-    };
-
-    const rejectOnce = (error: Error) => {
-      if (settled) {
-        return;
-      }
-      settled = true;
-      cleanup();
-      reject(error);
-    };
-
-    const rejectVoiceError = (message: string, code: VoiceCaptureErrorCode, rawCode?: string) => {
-      rejectOnce(new VoiceCaptureError(message, code, rawCode));
-    };
-
-    const startRecognition = async () => {
-      if (settled || silenceTimedOut || isStarting) {
-        return;
-      }
-      isStarting = true;
-      try {
-        await nativeVoice.start('en-US');
-      } catch (error) {
-        const rawMessage = error instanceof Error ? error.message : typeof error === 'string' ? error : undefined;
-        lastRetryableErrorCode = 'start-failed';
-        lastRetryableRawCode = rawMessage;
-        if (hasReachedListenDeadline()) {
-          rejectVoiceError('Could not start voice recognition.', 'start-failed', rawMessage);
-          return;
-        }
-        scheduleRestart();
-      } finally {
-        isStarting = false;
-      }
-    };
-
-    const scheduleRestart = () => {
-      if (settled || silenceTimedOut) {
-        return;
-      }
-      if (restartTimer) {
-        clearTimeout(restartTimer);
-      }
-      restartTimer = setTimeout(() => {
-        void startRecognition();
-      }, VOICE_RESTART_DELAY_MS);
-    };
-
-    const silenceTimeout = setTimeout(() => {
-      if (settled) {
-        return;
-      }
-      silenceTimedOut = true;
-      rejectVoiceError(
-        'No speech was detected.',
-        lastRetryableErrorCode ?? 'no-speech',
-        lastRetryableRawCode
-      );
-    }, MIN_VOICE_LISTEN_MS);
-    const handleAbort = () => {
-      rejectVoiceError('Voice capture was cancelled.', 'aborted', 'aborted');
-    };
-    if (signal) {
-      signal.addEventListener('abort', handleAbort, { once: true });
-    }
-
-    const resolveFromNativeEvent = (event: NativeVoiceResultsEvent) => {
-      const candidate = Array.isArray(event.value) ? event.value.find((entry) => typeof entry === 'string' && entry.trim().length > 0) : undefined;
-      const transcript = candidate ? normalizeVoiceText(candidate) : '';
-      if (transcript.length > 0) {
-        resolveOnce(transcript);
-      }
-    };
-
-    nativeVoice.onSpeechResults = resolveFromNativeEvent;
-    nativeVoice.onSpeechPartialResults = resolveFromNativeEvent;
-    nativeVoice.onSpeechError = (event) => {
-      const { code, rawCode } = parseNativeVoiceError(event);
-      if (code === 'not-allowed' || code === 'service-not-allowed') {
-        rejectVoiceError('Microphone permission was denied.', code, rawCode);
-        return;
-      }
-      if (code === 'audio-capture') {
-        rejectVoiceError('Microphone is unavailable on this device.', code, rawCode);
-        return;
-      }
-
-      if (!silenceTimedOut && !hasReachedListenDeadline()) {
-        lastRetryableErrorCode = code;
-        lastRetryableRawCode = rawCode;
-        scheduleRestart();
-        return;
-      }
-
-      if (RETRYABLE_SPEECH_ERRORS.has(code)) {
-        rejectVoiceError('No speech was detected.', code, rawCode);
-        return;
-      }
-
-      rejectVoiceError('Could not capture your voice command.', code, rawCode);
-    };
-    nativeVoice.onSpeechEnd = () => {
-      if (settled) {
-        return;
-      }
-      if (silenceTimedOut || hasReachedListenDeadline()) {
-        rejectVoiceError(
-          'No speech was detected.',
-          lastRetryableErrorCode ?? 'no-speech',
-          lastRetryableRawCode
-        );
-        return;
-      }
-      scheduleRestart();
-    };
-
-    void startRecognition();
-  });
-}
-
-export function isVoiceCaptureSupported(): boolean {
-  return Boolean(getNativeVoiceModule() || getSpeechRecognitionCtor());
-}
-
-export function captureVoiceTranscript(options?: CaptureVoiceTranscriptOptions): Promise<string> {
-  if (Platform.OS !== 'web' && getNativeVoiceModule()) {
-    return captureNativeVoiceTranscript(options);
-  }
-  return ensureWebMicrophoneAvailable().then(() => captureWebVoiceTranscript(options));
-}
 
 function normalizeIntent(value: unknown): VoiceTaskIntent {
   if (value === 'add' || value === 'remove') {
@@ -1003,6 +694,36 @@ function fallbackUnknown(message?: string): VoiceTaskInterpretation {
   };
 }
 
+function tryMatchRemoveIntent(transcript: string, tasks: VoiceTaskCandidate[]): VoiceTaskInterpretation {
+  const query = buildRemoveQueryFromTranscript(transcript);
+  if (!query) {
+    return fallbackUnknown('Tell me which task to remove.');
+  }
+
+  const { best, bestScore, secondScore } = findBestTaskMatch(tasks, query);
+  if (!best || bestScore < 0.62) {
+    return fallbackUnknown(`I could not find a task matching "${query}".`);
+  }
+
+  const ambiguityPenalty = secondScore >= bestScore - 0.08 ? 0.2 : 0;
+  const confidence = Math.max(0.45, Math.min(0.99, bestScore - ambiguityPenalty));
+  const needsConfirmation = confidence < 0.92;
+  const dateSuffix = best.taskType === 'one-time' && best.dateISO ? ` (${best.dateISO})` : '';
+
+  return {
+    intent: 'remove',
+    confidence,
+    needsConfirmation,
+    taskType: best.taskType,
+    targetTaskId: best.id,
+    title: best.title,
+    dateISO: best.dateISO,
+    confirmationMessage: needsConfirmation
+      ? `I heard: remove "${best.title}"${dateSuffix}. Is that right?`
+      : `Remove "${best.title}"${dateSuffix}.`,
+  };
+}
+
 function fallbackParseVoiceCommand(input: VoiceTaskInterpretRequest): VoiceTaskInterpretation {
   const transcript = normalizeVoiceText(input.transcript);
   if (!transcript) {
@@ -1014,33 +735,7 @@ function fallbackParseVoiceCommand(input: VoiceTaskInterpretRequest): VoiceTaskI
   const looksLikeRemove = looksLikeRemoveIntent(lowered);
 
   if (looksLikeRemove && !looksLikeAdd) {
-    const query = buildRemoveQueryFromTranscript(transcript);
-    if (!query) {
-      return fallbackUnknown('Tell me which task to remove.');
-    }
-
-    const { best, bestScore, secondScore } = findBestTaskMatch(input.tasks, query);
-    if (!best || bestScore < 0.62) {
-      return fallbackUnknown(`I could not find a task matching "${query}".`);
-    }
-
-    const ambiguityPenalty = secondScore >= bestScore - 0.08 ? 0.2 : 0;
-    const confidence = Math.max(0.45, Math.min(0.99, bestScore - ambiguityPenalty));
-    const needsConfirmation = confidence < 0.92;
-    const dateSuffix = best.taskType === 'one-time' && best.dateISO ? ` (${best.dateISO})` : '';
-
-    return {
-      intent: 'remove',
-      confidence,
-      needsConfirmation,
-      taskType: best.taskType,
-      targetTaskId: best.id,
-      title: best.title,
-      dateISO: best.dateISO,
-      confirmationMessage: needsConfirmation
-        ? `I heard: remove "${best.title}"${dateSuffix}. Is that right?`
-        : `Remove "${best.title}"${dateSuffix}.`,
-    };
+    return tryMatchRemoveIntent(transcript, input.tasks);
   }
 
   if (looksLikeAdd) {
@@ -1075,33 +770,7 @@ function fallbackParseVoiceCommand(input: VoiceTaskInterpretRequest): VoiceTaskI
   }
 
   if (looksLikeRemove) {
-    const query = buildRemoveQueryFromTranscript(transcript);
-    if (!query) {
-      return fallbackUnknown('Tell me which task to remove.');
-    }
-
-    const { best, bestScore, secondScore } = findBestTaskMatch(input.tasks, query);
-    if (!best || bestScore < 0.62) {
-      return fallbackUnknown(`I could not find a task matching "${query}".`);
-    }
-
-    const ambiguityPenalty = secondScore >= bestScore - 0.08 ? 0.2 : 0;
-    const confidence = Math.max(0.45, Math.min(0.99, bestScore - ambiguityPenalty));
-    const needsConfirmation = confidence < 0.92;
-    const dateSuffix = best.taskType === 'one-time' && best.dateISO ? ` (${best.dateISO})` : '';
-
-    return {
-      intent: 'remove',
-      confidence,
-      needsConfirmation,
-      taskType: best.taskType,
-      targetTaskId: best.id,
-      title: best.title,
-      dateISO: best.dateISO,
-      confirmationMessage: needsConfirmation
-        ? `I heard: remove "${best.title}"${dateSuffix}. Is that right?`
-        : `Remove "${best.title}"${dateSuffix}.`,
-    };
+    return tryMatchRemoveIntent(transcript, input.tasks);
   }
 
   return fallbackUnknown();

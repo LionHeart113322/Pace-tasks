@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { AccessibilityInfo, Animated, Pressable, StyleSheet, Text, View } from 'react-native';
 import { ChevronDownIcon } from 'react-native-heroicons/outline';
 import Svg, { Path } from 'react-native-svg';
@@ -6,7 +6,7 @@ import Svg, { Path } from 'react-native-svg';
 import { buildShadowStyle, colorWithAlpha } from '../../theme/shadow';
 import { fontWeightFamily, radii, spacing, type ThemeColors, useAppTheme } from '../../theme/theme';
 import { isAnchorInList, isStepOwnedByAnchors } from './modalSpotlightTargets';
-import { buildMaskPath, clampNumber, toSpotlightHole } from './spotlightGeometry';
+import { buildMaskPath, clampNumber, toLocalRect, toSpotlightHole } from './spotlightGeometry';
 import type { AnchorRect, TutorialAnchorId } from './types';
 import { usePostOnboardingTutorial } from './usePostOnboardingTutorial';
 
@@ -21,16 +21,7 @@ type OverlaySize = {
   height: number;
 };
 
-const PREFER_CARD_ABOVE_MODAL_STEP_IDS = new Set([
-  'daily_name_task',
-  'daily_due_time_intro',
-  'daily_reminders_intro',
-  'daily_weekdays',
-  'daily_save_task',
-  'one_time_name_task',
-  'one_time_important',
-  'one_time_save_task',
-]);
+const MODAL_COACH_CARD_HEIGHT = 188;
 
 function getPrimaryLabel(stepId: string): string {
   if (stepId === 'finish') {
@@ -42,9 +33,10 @@ function getPrimaryLabel(stepId: string): string {
 export function TutorialModalOverlay({ visible, containerRect, supportedAnchorIds }: TutorialModalOverlayProps) {
   const { colors } = useAppTheme();
   const styles = useMemo(() => createStyles(colors), [colors]);
+  const overlayRef = useRef<View>(null);
   const arrowPulse = useRef(new Animated.Value(0)).current;
   const [overlaySize, setOverlaySize] = useState<OverlaySize>({ width: 0, height: 0 });
-  const [cardHeight, setCardHeight] = useState(172);
+  const [overlayWindowRect, setOverlayWindowRect] = useState<AnchorRect | null>(null);
   const {
     visibleStep,
     activeAnchorId,
@@ -56,14 +48,45 @@ export function TutorialModalOverlay({ visible, containerRect, supportedAnchorId
     finalizeTutorial,
   } = usePostOnboardingTutorial();
 
+  const measureOverlayRect = useCallback(() => {
+    const overlayNode = overlayRef.current;
+    if (!overlayNode) {
+      return;
+    }
+    overlayNode.measureInWindow((x, y, measuredWidth, measuredHeight) => {
+      if (measuredWidth <= 1 || measuredHeight <= 1) {
+        return;
+      }
+      setOverlayWindowRect((previous) => {
+        if (
+          previous &&
+          Math.abs(previous.x - x) < 1 &&
+          Math.abs(previous.y - y) < 1 &&
+          Math.abs(previous.width - measuredWidth) < 1 &&
+          Math.abs(previous.height - measuredHeight) < 1
+        ) {
+          return previous;
+        }
+        return {
+          x,
+          y,
+          width: measuredWidth,
+          height: measuredHeight,
+        };
+      });
+    });
+  }, []);
+
   const ownsCurrentStep = Boolean(visible && visibleStep && isStepOwnedByAnchors(visibleStep, supportedAnchorIds));
   const overlayWidth = overlaySize.width;
   const overlayHeight = overlaySize.height;
   const hasSupportedActiveAnchor = isAnchorInList(activeAnchorId, supportedAnchorIds);
+  const localActiveAnchorRect =
+    ownsCurrentStep && activeAnchorRect && overlayWindowRect ? toLocalRect(activeAnchorRect, overlayWindowRect) : null;
 
   const spotlightHole =
-    ownsCurrentStep && activeAnchorRect && hasSupportedActiveAnchor && overlayWidth > 0 && overlayHeight > 0
-      ? toSpotlightHole(activeAnchorRect, {
+    localActiveAnchorRect && hasSupportedActiveAnchor && overlayWidth > 0 && overlayHeight > 0
+      ? toSpotlightHole(localActiveAnchorRect, {
           boundsWidth: overlayWidth,
           boundsHeight: overlayHeight,
           padding: 10,
@@ -106,6 +129,15 @@ export function TutorialModalOverlay({ visible, containerRect, supportedAnchorId
     };
   }, [arrowPulse, ownsCurrentStep, spotlightHole, visibleStep]);
 
+  useEffect(() => {
+    if (!ownsCurrentStep) {
+      return;
+    }
+    requestAnimationFrame(() => {
+      measureOverlayRect();
+    });
+  }, [measureOverlayRect, ownsCurrentStep, overlayWidth, overlayHeight]);
+
   if (!ownsCurrentStep || !visibleStep) {
     return null;
   }
@@ -121,39 +153,53 @@ export function TutorialModalOverlay({ visible, containerRect, supportedAnchorId
           Math.max(safeInset, overlayWidth - cardWidth - safeInset)
         )
       : safeInset;
+  const cardHeight = MODAL_COACH_CARD_HEIGHT;
   const cardMinTop = safeInset;
   const cardMaxTop = overlayHeight > 0 ? Math.max(cardMinTop, overlayHeight - cardHeight - safeInset) : cardMinTop;
-  const cardTop = (() => {
-    if (overlayHeight <= 0) {
-      return cardMinTop;
-    }
-    if (
-      containerRect &&
-      PREFER_CARD_ABOVE_MODAL_STEP_IDS.has(visibleStep.id)
-    ) {
-      const outsideTop = containerRect.y - cardHeight - 14;
-      if (outsideTop >= cardMinTop) {
-        return outsideTop;
-      }
-    }
-    if (!spotlightHole) {
-      return clampNumber((overlayHeight - cardHeight) / 2, cardMinTop, cardMaxTop);
-    }
-
-    const belowTop = spotlightHole.y + spotlightHole.height + 14;
-    const aboveTop = spotlightHole.y - cardHeight - 14;
-    const belowSpace = overlayHeight - belowTop - safeInset;
-    const aboveSpace = spotlightHole.y - safeInset - 14;
-    const preferBelow = belowSpace >= cardHeight || belowSpace >= aboveSpace;
-    return clampNumber(preferBelow ? belowTop : aboveTop, cardMinTop, cardMaxTop);
-  })();
+  const cardTop = clampNumber(spacing.lg, cardMinTop, cardMaxTop);
 
   const arrowLeft = spotlightHole
     ? clampNumber(spotlightHole.x + spotlightHole.width / 2 - 17, 8, Math.max(8, overlayWidth - 42))
     : 8;
-  const arrowTop = spotlightHole
-    ? clampNumber(spotlightHole.y - 42, 8, Math.max(8, overlayHeight - 42))
-    : 8;
+  const { arrowTop, arrowPointsDown } = (() => {
+    if (!spotlightHole) {
+      return { arrowTop: 8, arrowPointsDown: true };
+    }
+
+    const minArrowTop = 8;
+    const maxArrowTop = Math.max(8, overlayHeight - 42);
+    const topCandidate = clampNumber(spotlightHole.y - 42, minArrowTop, maxArrowTop);
+    const bottomCandidate = clampNumber(spotlightHole.y + spotlightHole.height + 4, minArrowTop, maxArrowTop);
+    const cardBottom = cardTop + cardHeight;
+    const overlapsCard = (candidateTop: number) => {
+      const candidateBottom = candidateTop + 34;
+      return candidateBottom > cardTop - 4 && candidateTop < cardBottom + 4;
+    };
+
+    const preferTop = cardTop < spotlightHole.y;
+    const preferredTop = preferTop ? topCandidate : bottomCandidate;
+    const alternateTop = preferTop ? bottomCandidate : topCandidate;
+    let useTopPlacement = preferTop;
+    let resolvedArrowTop = preferredTop;
+
+    if (overlapsCard(resolvedArrowTop) && !overlapsCard(alternateTop)) {
+      useTopPlacement = !preferTop;
+      resolvedArrowTop = alternateTop;
+    } else if (overlapsCard(resolvedArrowTop) && overlapsCard(alternateTop)) {
+      const cardCenter = cardTop + cardHeight / 2;
+      const preferredDistance = Math.abs(resolvedArrowTop + 17 - cardCenter);
+      const alternateDistance = Math.abs(alternateTop + 17 - cardCenter);
+      if (alternateDistance > preferredDistance) {
+        useTopPlacement = !preferTop;
+        resolvedArrowTop = alternateTop;
+      }
+    }
+
+    return {
+      arrowTop: resolvedArrowTop,
+      arrowPointsDown: useTopPlacement,
+    };
+  })();
   const arrowTranslateY = arrowPulse.interpolate({
     inputRange: [0, 1],
     outputRange: [-3, 3],
@@ -172,6 +218,8 @@ export function TutorialModalOverlay({ visible, containerRect, supportedAnchorId
 
   return (
     <View
+      ref={overlayRef}
+      collapsable={false}
       style={styles.root}
       onLayout={(event) => {
         const { width, height } = event.nativeEvent.layout;
@@ -180,6 +228,9 @@ export function TutorialModalOverlay({ visible, containerRect, supportedAnchorId
             return previous;
           }
           return { width, height };
+        });
+        requestAnimationFrame(() => {
+          measureOverlayRect();
         });
       }}
     >
@@ -233,7 +284,10 @@ export function TutorialModalOverlay({ visible, containerRect, supportedAnchorId
                     blurRadius: 12,
                     opacity: 0.36,
                   }),
-                  transform: [{ translateY: arrowTranslateY }],
+                  transform: [
+                    { translateY: arrowTranslateY },
+                    { rotate: arrowPointsDown ? '0deg' : '180deg' },
+                  ],
                 },
               ]}
             >
@@ -293,16 +347,13 @@ export function TutorialModalOverlay({ visible, containerRect, supportedAnchorId
       <View
         accessibilityRole="summary"
         accessible
-        onLayout={(event) => {
-          const nextHeight = event.nativeEvent.layout.height;
-          setCardHeight((previous) => (Math.abs(previous - nextHeight) < 1 ? previous : nextHeight));
-        }}
         style={[
           styles.coachCard,
           {
             top: cardTop,
             left: cardLeft,
             width: cardWidth,
+            height: cardHeight,
             borderColor: colors.border,
             backgroundColor: colors.surface,
           },

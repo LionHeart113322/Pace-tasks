@@ -1,5 +1,10 @@
 import React, { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState } from 'react';
 
+import {
+  REFLECTION_NOTE_MAX_LENGTH,
+  sanitizeHighlightInput,
+  sanitizeTaskTitleInput,
+} from '../constants/inputLimits';
 import { isCloudSyncFeatureEnabled, loadCloudAppState, saveCloudAppState } from '../services/cloudSync';
 import {
   FREE_MAX_ONE_TIME_TASKS,
@@ -14,7 +19,6 @@ import {
   canShowFullScreenPaywall as canShowFullScreenPaywallInternal,
   canShowInlinePaywall as canShowInlinePaywallInternal,
   canUseFeature as canUseFeatureInternal,
-  consumeUsageForFeature,
   markFullScreenPaywallShown as markFullScreenPaywallShownInternal,
   markInlinePaywallShown as markInlinePaywallShownInternal,
   markPaywallDismissed as markPaywallDismissedInternal,
@@ -25,6 +29,7 @@ import {
   type PaywallSource,
   type PaywallSurface,
 } from '../services/monetization';
+import { preloadSoundEffects, setSoundEffectsEnabledFlag } from '../services/soundEffects';
 import { clearAppState, loadAppState, normalizeAppState, saveAppState } from '../services/storage';
 import {
   buildTaskId,
@@ -152,21 +157,26 @@ type AppStoreContextValue = {
   deleteDailyTaskWithUndo: (taskId: string) => DeletedDailyTaskSnapshot | undefined;
   undoDeleteDailyTask: (snapshot: DeletedDailyTaskSnapshot) => void;
   removeDailyTask: (taskId: string) => void;
+  moveDailyTask: (taskId: string, toIndex: number) => void;
   addOneTimeTask: (input: OneTimeTaskInput) => AppStoreMutationResult;
   updateOneTimeTask: (taskId: string, patch: OneTimeTaskPatch) => AppStoreMutationResult;
   deleteOneTimeTaskWithUndo: (taskId: string) => DeletedOneTimeTaskSnapshot | undefined;
   undoDeleteOneTimeTask: (snapshot: DeletedOneTimeTaskSnapshot) => void;
   removeOneTimeTask: (taskId: string) => void;
+  moveOneTimeTaskInDate: (taskId: string, dateISO: string, toIndex: number) => void;
   setDayReflection: (dateISO: string, patch: DayReflectionPatch) => void;
   setCheckinTimes: (times: CheckinTime[]) => AppStoreMutationResult;
   setDailyCheckinReminderSettings: (count: number, intervalMinutes: number) => void;
   setDailyReminderBurstsForDate: (dateISO: string, bursts: DailyReminderBurst[]) => void;
   setTodayScreenSections: (sections: AppState['settings']['todayScreenSections']) => void;
   setHistoryScreenSections: (sections: AppState['settings']['historyScreenSections']) => void;
+  setShowDaySummarySection: (enabled: boolean) => void;
+  setShowWeekSummarySection: (enabled: boolean) => void;
   setTypographyFontFamily: (fontFamily: string) => void;
   setThemePreference: (themePreference: ThemePreference) => void;
   setCloudSyncEnabled: (enabled: boolean) => void;
   setNotificationsEnabled: (enabled: boolean) => void;
+  setSoundEffectsEnabled: (enabled: boolean) => void;
   setNotificationSound: (payload: { mode: 'default' } | { mode: 'custom'; uri: string; name: string }) => void;
   ensureAiTaskChat: (payload: {
     taskId: string;
@@ -178,9 +188,9 @@ type AppStoreContextValue = {
   setActiveAiTask: (taskId: string | undefined) => void;
   getActiveAiTaskChat: () => AiTaskChat | undefined;
   setPlanTier: (planTier: PlanTier) => void;
+  setDeveloperPlanTierOverride: (planTier: PlanTier | undefined) => void;
   syncMonetizationDate: (now?: Date) => void;
   canUseFeature: (featureKey: ProFeatureKey, now?: Date) => FeatureGateResult;
-  consumeFeature: (featureKey: ProFeatureKey, now?: Date) => void;
   canShowFullScreenPaywall: (nowISO?: string) => boolean;
   canShowInlinePaywall: (nowISO?: string) => boolean;
   markFullScreenPaywallShown: (nowISO?: string) => void;
@@ -200,11 +210,20 @@ type AppStoreContextValue = {
 const AppStoreContext = createContext<AppStoreContextValue | null>(null);
 
 function ensureTitle(value: string, fallback: string): string {
-  return value.trim() || fallback;
+  const normalized = sanitizeTaskTitleInput(value);
+  if (normalized.length > 0) {
+    return normalized;
+  }
+  return sanitizeTaskTitleInput(fallback);
 }
 
 function sanitizeOptionalReflection(value: string | undefined): string | undefined {
-  const trimmed = value?.trim();
+  const trimmed = value?.trim().slice(0, REFLECTION_NOTE_MAX_LENGTH);
+  return trimmed ? trimmed : undefined;
+}
+
+function sanitizeOptionalHighlight(value: string | undefined): string | undefined {
+  const trimmed = value ? sanitizeHighlightInput(value) : '';
   return trimmed ? trimmed : undefined;
 }
 
@@ -274,6 +293,20 @@ function mutationError(errorCode: FreeLimitErrorCode): AppStoreMutationResult {
     ok: false,
     errorCode,
   };
+}
+
+function reorderArray<T>(items: T[], fromIndex: number, toIndex: number): T[] {
+  if (fromIndex === toIndex) {
+    return items;
+  }
+  if (fromIndex < 0 || fromIndex >= items.length || toIndex < 0 || toIndex >= items.length) {
+    return items;
+  }
+
+  const nextItems = [...items];
+  const [movedItem] = nextItems.splice(fromIndex, 1);
+  nextItems.splice(toIndex, 0, movedItem);
+  return nextItems;
 }
 
 function computeOneTimeTaskActiveCountWithCandidate(
@@ -459,6 +492,18 @@ export function AppStoreProvider({ children }: { children: React.ReactNode }) {
       };
     });
   }, [isHydrated]);
+
+  useEffect(() => {
+    if (!isHydrated) {
+      return;
+    }
+    preloadSoundEffects();
+    setSoundEffectsEnabledFlag(state.settings.soundEffectsEnabled);
+  }, [isHydrated]);
+
+  useEffect(() => {
+    setSoundEffectsEnabledFlag(state.settings.soundEffectsEnabled);
+  }, [state.settings.soundEffectsEnabled]);
 
   useEffect(() => {
     if (!isHydrated || !isCloudSyncFeatureEnabled()) {
@@ -953,6 +998,25 @@ export function AppStoreProvider({ children }: { children: React.ReactNode }) {
 
   const removeDailyTask = useCallback((taskId: string) => void deleteDailyTaskWithUndo(taskId), [deleteDailyTaskWithUndo]);
 
+  const moveDailyTask = useCallback((taskId: string, toIndex: number) => {
+    setState((previous) => {
+      const fromIndex = previous.dailyTasks.findIndex((task) => task.id === taskId);
+      if (fromIndex < 0) {
+        return previous;
+      }
+
+      const clampedToIndex = Math.max(0, Math.min(previous.dailyTasks.length - 1, Math.floor(toIndex)));
+      if (fromIndex === clampedToIndex) {
+        return previous;
+      }
+
+      return {
+        ...previous,
+        dailyTasks: reorderArray(previous.dailyTasks, fromIndex, clampedToIndex),
+      };
+    });
+  }, []);
+
   const addOneTimeTask = useCallback((input: OneTimeTaskInput): AppStoreMutationResult => {
     const title = ensureTitle(input.title, 'One-time task');
     const dueTime = input.dueTime ? sanitizeCheckinTime(input.dueTime) : undefined;
@@ -1167,11 +1231,53 @@ export function AppStoreProvider({ children }: { children: React.ReactNode }) {
 
   const removeOneTimeTask = useCallback((taskId: string) => void deleteOneTimeTaskWithUndo(taskId), [deleteOneTimeTaskWithUndo]);
 
+  const moveOneTimeTaskInDate = useCallback((taskId: string, dateISO: string, toIndex: number) => {
+    setState((previous) => {
+      const dateTaskIndexes = previous.oneTimeTasks.reduce<number[]>((indexes, task, index) => {
+        if (task.dateISO === dateISO) {
+          indexes.push(index);
+        }
+        return indexes;
+      }, []);
+
+      if (dateTaskIndexes.length <= 1) {
+        return previous;
+      }
+
+      const fromGlobalIndex = previous.oneTimeTasks.findIndex((task) => task.id === taskId && task.dateISO === dateISO);
+      if (fromGlobalIndex < 0) {
+        return previous;
+      }
+
+      const fromDateIndex = dateTaskIndexes.indexOf(fromGlobalIndex);
+      if (fromDateIndex < 0) {
+        return previous;
+      }
+
+      const clampedToIndex = Math.max(0, Math.min(dateTaskIndexes.length - 1, Math.floor(toIndex)));
+      if (fromDateIndex === clampedToIndex) {
+        return previous;
+      }
+
+      const dateTasks = dateTaskIndexes.map((index) => previous.oneTimeTasks[index]);
+      const reorderedDateTasks = reorderArray(dateTasks, fromDateIndex, clampedToIndex);
+      const nextOneTimeTasks = [...previous.oneTimeTasks];
+      dateTaskIndexes.forEach((globalIndex, dateIndex) => {
+        nextOneTimeTasks[globalIndex] = reorderedDateTasks[dateIndex];
+      });
+
+      return {
+        ...previous,
+        oneTimeTasks: nextOneTimeTasks,
+      };
+    });
+  }, []);
+
   const setDayReflection = useCallback((dateISO: string, patch: DayReflectionPatch) => {
     setState((previous) => {
       const previousLog = previous.logsByDate[dateISO] ?? createEmptyDayLog(dateISO);
       const nextHighlight =
-        patch.highlight === undefined ? previousLog.dayHighlight : sanitizeOptionalReflection(patch.highlight);
+        patch.highlight === undefined ? previousLog.dayHighlight : sanitizeOptionalHighlight(patch.highlight);
       const nextWentPoorly =
         patch.wentPoorly === undefined ? previousLog.dayWentPoorly : sanitizeOptionalReflection(patch.wentPoorly);
 
@@ -1287,10 +1393,21 @@ export function AppStoreProvider({ children }: { children: React.ReactNode }) {
     [updateSettings]
   );
 
+  const setShowDaySummarySection = useCallback(
+    (enabled: boolean) => updateSettings({ showDaySummarySection: enabled }),
+    [updateSettings]
+  );
+
+  const setShowWeekSummarySection = useCallback(
+    (enabled: boolean) => updateSettings({ showWeekSummarySection: enabled }),
+    [updateSettings]
+  );
+
   const setTypographyFontFamily = useCallback((fontFamily: string) => updateSettings({ typographyFontFamily: fontFamily }), [updateSettings]);
   const setThemePreference = useCallback((themePreference: ThemePreference) => updateSettings({ themePreference }), [updateSettings]);
   const setCloudSyncEnabled = useCallback((enabled: boolean) => updateSettings({ cloudSyncEnabled: enabled }), [updateSettings]);
   const setNotificationsEnabled = useCallback((enabled: boolean) => updateSettings({ notificationsEnabled: enabled }), [updateSettings]);
+  const setSoundEffectsEnabled = useCallback((enabled: boolean) => updateSettings({ soundEffectsEnabled: enabled }), [updateSettings]);
 
   const setNotificationSound = useCallback(
     (payload: { mode: 'default' } | { mode: 'custom'; uri: string; name: string }) => {
@@ -1425,6 +1542,22 @@ export function AppStoreProvider({ children }: { children: React.ReactNode }) {
     });
   }, []);
 
+  const setDeveloperPlanTierOverride = useCallback((planTier: PlanTier | undefined) => {
+    setState((previous) => {
+      if (previous.monetization.developerPlanTierOverride === planTier) {
+        return previous;
+      }
+
+      return {
+        ...previous,
+        monetization: {
+          ...previous.monetization,
+          developerPlanTierOverride: planTier,
+        },
+      };
+    });
+  }, []);
+
   const syncMonetizationDate = useCallback((now: Date = new Date()) => {
     setState((previous) => {
       const refreshedUsageCounters = refreshUsageCountersForDate(previous.monetization.usageCounters, now);
@@ -1455,25 +1588,6 @@ export function AppStoreProvider({ children }: { children: React.ReactNode }) {
     },
     [state.monetization.planTier, state.monetization.usageCounters]
   );
-
-  const consumeFeature = useCallback((featureKey: ProFeatureKey, now: Date = new Date()) => {
-    setState((previous) => {
-      const refreshedUsageCounters = refreshUsageCountersForDate(previous.monetization.usageCounters, now);
-      const nextUsageCounters = consumeUsageForFeature(previous.monetization.planTier, refreshedUsageCounters, featureKey);
-
-      if (nextUsageCounters === previous.monetization.usageCounters) {
-        return previous;
-      }
-
-      return {
-        ...previous,
-        monetization: {
-          ...previous.monetization,
-          usageCounters: nextUsageCounters,
-        },
-      };
-    });
-  }, []);
 
   const canShowFullScreenPaywall = useCallback(
     (nowISO: string = new Date().toISOString()): boolean => {
@@ -1726,30 +1840,35 @@ export function AppStoreProvider({ children }: { children: React.ReactNode }) {
       deleteDailyTaskWithUndo,
       undoDeleteDailyTask,
       removeDailyTask,
+      moveDailyTask,
       addOneTimeTask,
       updateOneTimeTask,
       deleteOneTimeTaskWithUndo,
       undoDeleteOneTimeTask,
       removeOneTimeTask,
+      moveOneTimeTaskInDate,
       setDayReflection,
       setCheckinTimes,
       setDailyCheckinReminderSettings,
       setDailyReminderBurstsForDate,
       setTodayScreenSections,
       setHistoryScreenSections,
+      setShowDaySummarySection,
+      setShowWeekSummarySection,
       setTypographyFontFamily,
       setThemePreference,
       setCloudSyncEnabled,
       setNotificationsEnabled,
+      setSoundEffectsEnabled,
       setNotificationSound,
       ensureAiTaskChat,
       appendAiTaskChatMessage,
       setActiveAiTask,
       getActiveAiTaskChat,
       setPlanTier,
+      setDeveloperPlanTierOverride,
       syncMonetizationDate,
       canUseFeature,
-      consumeFeature,
       canShowFullScreenPaywall,
       canShowInlinePaywall,
       markFullScreenPaywallShown,
@@ -1780,7 +1899,9 @@ export function AppStoreProvider({ children }: { children: React.ReactNode }) {
       isHydrated,
       queuedPaywallPrompt,
       removeDailyTask,
+      moveDailyTask,
       removeOneTimeTask,
+      moveOneTimeTaskInDate,
       resetAllData,
       resetPaywallSessionState,
       clearQueuedPaywallPrompt,
@@ -1794,9 +1915,10 @@ export function AppStoreProvider({ children }: { children: React.ReactNode }) {
       setDailyReminderBurstsForDate,
       setTodayScreenSections,
       setHistoryScreenSections,
+      setShowDaySummarySection,
+      setShowWeekSummarySection,
       syncMonetizationDate,
       canUseFeature,
-      consumeFeature,
       canShowFullScreenPaywall,
       canShowInlinePaywall,
       markFullScreenPaywallShown,
@@ -1804,6 +1926,7 @@ export function AppStoreProvider({ children }: { children: React.ReactNode }) {
       markPaywallDismissed,
       setNotificationSound,
       setNotificationsEnabled,
+      setSoundEffectsEnabled,
       setTaskState,
       setThemePreference,
       setCloudSyncEnabled,
@@ -1812,6 +1935,7 @@ export function AppStoreProvider({ children }: { children: React.ReactNode }) {
       appendAiTaskChatMessage,
       setActiveAiTask,
       getActiveAiTaskChat,
+      setDeveloperPlanTierOverride,
       showInlinePaywallPrompt,
       dismissInlinePaywallPrompt,
       state,

@@ -18,7 +18,6 @@ import { SafeAreaProvider } from 'react-native-safe-area-context';
 
 import { BillingProvider, useBilling } from './src/billing';
 import { EarlyPaywallModal } from './src/components/EarlyPaywallModal';
-import { InlinePaywallBanner } from './src/components/InlinePaywallBanner';
 import { AppNavigator } from './src/navigation/AppNavigator';
 import type { RootStackParamList } from './src/navigation/types';
 import { ActivationOnboardingScreen } from './src/screens/ActivationOnboardingScreen';
@@ -26,6 +25,8 @@ import { AuthOnboardingScreen } from './src/screens/AuthOnboardingScreen';
 import { trackEvent } from './src/services/analytics';
 import { getPaywallCopy, getTotalCompletedTaskCount, refreshPaywallPromptForDate, refreshUsageCountersForDate, type PaywallSource } from './src/services/monetization';
 import { playNotificationSoundFromUri } from './src/services/notificationSound';
+import { PLAN_TIER_PREVIEW_OVERRIDE } from './src/services/planTierPreview';
+import { assertReleaseConfig } from './src/services/releaseConfig';
 import {
   addNotificationReceivedListener,
   addNotificationResponseReceivedListener,
@@ -63,13 +64,16 @@ import {
   AppStoreProvider,
   getOneTimeTasksForDateFromState,
   getResolvedDailyTasksForDateFromState,
-  type InlinePaywallPrompt,
   useAppStore,
 } from './src/store/AppStore';
 import { darkColors, lightColors, useAppTheme } from './src/theme/theme';
 import { createDefaultTutorialState, saveTutorialState } from './src/tutorial/postOnboarding/storage';
 import type { AppState, DailyReminderBurst, DayLog, PlanTier, ProFeatureKey, TaskType } from './src/types/models';
 import { addDays, parseDateISO, sortCheckinTimes, toDateISO } from './src/utils/date';
+
+if (!__DEV__) {
+  assertReleaseConfig();
+}
 
 const TASK_REMINDER_HORIZON_DAYS = 7;
 const DAILY_CHECKIN_REMINDER_DAYS = 2;
@@ -220,25 +224,21 @@ function AppShell() {
     state,
     isHydrated,
     queuedPaywallPrompt,
-    inlinePaywallPrompt,
     applyMidnightAutofail,
     setDailyReminderBurstsForDate,
     setNotificationsEnabled,
     setPlanTier,
     syncMonetizationDate,
     canShowFullScreenPaywall,
-    canShowInlinePaywall,
     markFullScreenPaywallShown,
-    markInlinePaywallShown,
     markPaywallDismissed,
     setValueMomentShown,
     setFallbackShown,
     resetPaywallSessionState,
     clearQueuedPaywallPrompt,
-    showInlinePaywallPrompt,
     dismissInlinePaywallPrompt,
   } = useAppStore();
-  const { syncBillingIdentity, purchasePlan, snapshot } = useBilling();
+  const { mode: billingMode, syncBillingIdentity, purchasePlan, restorePurchases, snapshot } = useBilling();
   const { colors, themeMode } = useAppTheme();
   const notificationsSupported = isNotificationsSupported();
   const navigationRef = useNavigationContainerRef<RootStackParamList>();
@@ -256,6 +256,7 @@ function AppShell() {
   const [isOnboardingHydrated, setIsOnboardingHydrated] = useState(false);
   const [activePaywallSource, setActivePaywallSource] = useState<PaywallSource | null>(null);
   const [activePaywallFeatureKey, setActivePaywallFeatureKey] = useState<ProFeatureKey | undefined>(undefined);
+  const [activePaywallScreen, setActivePaywallScreen] = useState<string | undefined>(undefined);
   const [isTrialPurchaseBusy, setIsTrialPurchaseBusy] = useState(false);
   const [tutorialResetToken, setTutorialResetToken] = useState(0);
   const accountServiceConfigured = isSupabaseConfigured();
@@ -317,15 +318,24 @@ function AppShell() {
   }, [openNotificationTaskAction]);
 
   const showFullScreenPaywall = useCallback(
-    (source: PaywallSource, featureKey?: ProFeatureKey) => {
+    (source: PaywallSource, featureKey?: ProFeatureKey, screen?: string) => {
       const nowISO = new Date().toISOString();
       setActivePaywallSource(source);
       setActivePaywallFeatureKey(featureKey);
+      setActivePaywallScreen(screen);
       markFullScreenPaywallShown(nowISO);
       trackEvent('paywall_viewed', {
         source,
         surface: 'fullscreen',
         feature_key: featureKey,
+        screen,
+      });
+      trackEvent('paywall_variant_viewed', {
+        source,
+        surface: 'fullscreen',
+        feature_key: featureKey,
+        screen,
+        variant: 'v2',
       });
     },
     [markFullScreenPaywallShown]
@@ -339,14 +349,25 @@ function AppShell() {
         surface: 'fullscreen',
         action,
         feature_key: activePaywallFeatureKey,
+        screen: activePaywallScreen,
       });
+      if (action !== 'start_trial') {
+        trackEvent('paywall_secondary_cta_pressed', {
+          source,
+          surface: 'fullscreen',
+          feature_key: activePaywallFeatureKey,
+          screen: activePaywallScreen,
+          variant: 'v2',
+        });
+      }
       if (action !== 'start_trial') {
         markPaywallDismissed();
       }
       setActivePaywallSource(null);
       setActivePaywallFeatureKey(undefined);
+      setActivePaywallScreen(undefined);
     },
-    [activePaywallFeatureKey, activePaywallSource, markPaywallDismissed]
+    [activePaywallFeatureKey, activePaywallScreen, activePaywallSource, markPaywallDismissed]
   );
 
   const startTrialFromPaywall = useCallback(async () => {
@@ -354,6 +375,13 @@ function AppShell() {
       return;
     }
 
+    trackEvent('paywall_primary_cta_pressed', {
+      source: activePaywallSource ?? 'limit',
+      surface: 'fullscreen',
+      feature_key: activePaywallFeatureKey,
+      screen: activePaywallScreen,
+      variant: 'v2',
+    });
     setIsTrialPurchaseBusy(true);
     try {
       await purchasePlan('monthly');
@@ -364,13 +392,14 @@ function AppShell() {
     } finally {
       setIsTrialPurchaseBusy(false);
     }
-  }, [closePaywall, isTrialPurchaseBusy, purchasePlan]);
+  }, [activePaywallFeatureKey, activePaywallScreen, activePaywallSource, closePaywall, isTrialPurchaseBusy, purchasePlan]);
 
   const restartOnboardingFromSettings = useCallback(async () => {
     const next = await resetOnboardingForTesting();
     setOnboardingState(next);
     setActivePaywallSource(null);
     setActivePaywallFeatureKey(undefined);
+    setActivePaywallScreen(undefined);
     dismissInlinePaywallPrompt();
     trackEvent('onboarding_reset_for_testing', {
       source: 'settings',
@@ -479,12 +508,19 @@ function AppShell() {
   }, [authUserEmail, authUserId, isAuthHydrated, syncBillingIdentity]);
 
   useEffect(() => {
-    const nextPlanTier = resolvePlanTierFromBillingStatus(snapshot.status);
+    const billingPlanTier = resolvePlanTierFromBillingStatus(snapshot.status);
+    const fallbackPlanTier = billingMode === 'OFF' ? 'free' : billingPlanTier;
+    const developerPlanTierOverride = state.monetization.developerPlanTierOverride;
+    const nextPlanTier = developerPlanTierOverride ?? PLAN_TIER_PREVIEW_OVERRIDE ?? fallbackPlanTier;
     const previousPlanTier = previousPlanTierRef.current;
     if (previousPlanTier !== nextPlanTier) {
       trackEvent('pro_unlock_state_changed', {
         from_tier: previousPlanTier,
         to_tier: nextPlanTier,
+        billing_tier: billingPlanTier,
+        billing_mode: billingMode,
+        developer_override_tier: developerPlanTierOverride,
+        preview_override_tier: PLAN_TIER_PREVIEW_OVERRIDE,
       });
       previousPlanTierRef.current = nextPlanTier;
     }
@@ -495,11 +531,14 @@ function AppShell() {
       dismissInlinePaywallPrompt();
       setActivePaywallSource(null);
       setActivePaywallFeatureKey(undefined);
+      setActivePaywallScreen(undefined);
     }
 
   }, [
+    billingMode,
     dismissInlinePaywallPrompt,
     setPlanTier,
+    state.monetization.developerPlanTierOverride,
     snapshot.status,
   ]);
 
@@ -716,53 +755,22 @@ function AppShell() {
   }, [isHydrated, isOnboardingComplete, setDailyReminderBurstsForDate]);
 
   useEffect(() => {
-    if (!isHydrated || !isOnboardingComplete) {
-      return;
-    }
-    applyMidnightAutofail(toDateISO(new Date()));
-  }, [applyMidnightAutofail, isHydrated, isOnboardingComplete]);
-
-  useEffect(() => {
     if (!queuedPaywallPrompt) {
       return;
     }
-    const now = new Date();
-    const nowISO = now.toISOString();
 
-    if (queuedPaywallPrompt.surface === 'fullscreen') {
-      if (canShowFullScreenPaywall(nowISO) && !isPaywallVisible) {
-        showFullScreenPaywall(queuedPaywallPrompt.source, queuedPaywallPrompt.featureKey);
-      }
-      clearQueuedPaywallPrompt();
-      return;
+    if (!isPaywallVisible) {
+      showFullScreenPaywall(queuedPaywallPrompt.source, queuedPaywallPrompt.featureKey, queuedPaywallPrompt.screen);
     }
 
-    if (canShowInlinePaywall(nowISO)) {
-      markInlinePaywallShown(now);
-      const nextInlinePrompt: InlinePaywallPrompt = {
-        source: queuedPaywallPrompt.source,
-        featureKey: queuedPaywallPrompt.featureKey,
-        screen: queuedPaywallPrompt.screen,
-        shownAtISO: nowISO,
-      };
-      showInlinePaywallPrompt(nextInlinePrompt);
-      trackEvent('paywall_viewed', {
-        source: nextInlinePrompt.source,
-        surface: 'inline',
-        feature_key: nextInlinePrompt.featureKey,
-      });
-    }
-
+    dismissInlinePaywallPrompt();
     clearQueuedPaywallPrompt();
   }, [
-    canShowFullScreenPaywall,
-    canShowInlinePaywall,
     clearQueuedPaywallPrompt,
+    dismissInlinePaywallPrompt,
     isPaywallVisible,
-    markInlinePaywallShown,
     queuedPaywallPrompt,
     showFullScreenPaywall,
-    showInlinePaywallPrompt,
   ]);
 
   useEffect(() => {
@@ -938,50 +946,21 @@ function AppShell() {
       return;
     }
     void syncAllReminders();
-  }, [isHydrated, isOnboardingComplete, state, syncAllReminders]);
+  }, [
+    isHydrated,
+    isOnboardingComplete,
+    syncAllReminders,
+    state.settings.notificationsEnabled,
+    state.settings.checkinTimes,
+    state.settings.dailyCheckinReminderCount,
+    state.settings.dailyCheckinReminderIntervalMinutes,
+    state.dailyTasks,
+    state.oneTimeTasks,
+    state.logsByDate,
+    state.monetization.planTier,
+  ]);
 
-  const dismissInlinePrompt = useCallback(() => {
-    if (!inlinePaywallPrompt) {
-      return;
-    }
-    trackEvent('paywall_action', {
-      source: inlinePaywallPrompt.source,
-      surface: 'inline',
-      action: 'close',
-      feature_key: inlinePaywallPrompt.featureKey,
-    });
-    markPaywallDismissed();
-    dismissInlinePaywallPrompt();
-  }, [dismissInlinePaywallPrompt, inlinePaywallPrompt, markPaywallDismissed]);
-
-  const startTrialFromInline = useCallback(async () => {
-    if (!inlinePaywallPrompt || isTrialPurchaseBusy) {
-      return;
-    }
-
-    trackEvent('paywall_action', {
-      source: inlinePaywallPrompt.source,
-      surface: 'inline',
-      action: 'start_trial',
-      feature_key: inlinePaywallPrompt.featureKey,
-    });
-
-    setIsTrialPurchaseBusy(true);
-    try {
-      await purchasePlan('monthly');
-      dismissInlinePaywallPrompt();
-    } catch (error) {
-      const message = error instanceof Error && error.message.trim().length > 0 ? error.message : 'Purchase failed.';
-      Alert.alert('Could not start trial', message);
-    } finally {
-      setIsTrialPurchaseBusy(false);
-    }
-  }, [dismissInlinePaywallPrompt, inlinePaywallPrompt, isTrialPurchaseBusy, purchasePlan]);
-
-  const paywallCopy = getPaywallCopy(activePaywallSource ?? 'fallback', activePaywallFeatureKey);
-  const inlineCopy = inlinePaywallPrompt
-    ? getPaywallCopy(inlinePaywallPrompt.source, inlinePaywallPrompt.featureKey)
-    : undefined;
+  const paywallCopy = getPaywallCopy(activePaywallSource ?? 'fallback', activePaywallFeatureKey, activePaywallScreen);
 
   if (!isHydrated || !isAuthHydrated || !isOnboardingHydrated) {
     return (
@@ -1028,27 +1007,29 @@ function AppShell() {
     <>
       <StatusBar style={themeMode === 'dark' ? 'light' : 'dark'} />
       {appContent}
-      <InlinePaywallBanner
-        visible={Boolean(authSession && inlinePaywallPrompt && inlineCopy)}
-        fontFamily={state.settings.typographyFontFamily}
-        title={inlineCopy?.title ?? ''}
-        body={inlineCopy?.body ?? ''}
-        ctaLabel={inlineCopy?.primaryCta ?? 'Start 7-day Pro trial'}
-        onPressUpgrade={() => {
-          void startTrialFromInline();
-        }}
-        onClose={dismissInlinePrompt}
-      />
       <EarlyPaywallModal
         visible={isPaywallVisible}
         fontFamily={state.settings.typographyFontFamily}
         eyebrow={paywallCopy.eyebrow}
         title={paywallCopy.title}
         copy={paywallCopy.body}
+        bullets={paywallCopy.bullets}
+        reassurance={paywallCopy.reassurance}
+        footerActionLabel={paywallCopy.footerActionLabel}
         primaryCtaLabel={paywallCopy.primaryCta}
         secondaryCtaLabel={paywallCopy.secondaryCta}
         onStartTrial={() => {
           void startTrialFromPaywall();
+        }}
+        onRestorePurchases={() => {
+          void (async () => {
+            try {
+              await restorePurchases();
+            } catch (error) {
+              const message = error instanceof Error && error.message.trim().length > 0 ? error.message : 'Restore failed.';
+              Alert.alert('Could not restore purchases', message);
+            }
+          })();
         }}
         onNotNow={() => {
           closePaywall('keep_free');

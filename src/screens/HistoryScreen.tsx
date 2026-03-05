@@ -1,8 +1,8 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
-import { Alert, Animated, Modal, Pressable, ScrollView, StyleSheet, Text, View, useWindowDimensions } from 'react-native';
+import { Alert, Animated, Modal, Pressable, ScrollView, StyleSheet, Text, View } from 'react-native';
 import { useNavigation } from '@react-navigation/native';
 import type { NativeStackNavigationProp } from '@react-navigation/native-stack';
-import { Cog6ToothIcon } from 'react-native-heroicons/outline';
+import { Cog6ToothIcon, LockClosedIcon } from 'react-native-heroicons/outline';
 import { SafeAreaView } from 'react-native-safe-area-context';
 
 import type { RootStackParamList } from '../navigation/types';
@@ -28,8 +28,6 @@ type TaskRow = {
 };
 
 type TaskDayVisualState = 'completed' | 'missed' | 'pending' | 'inactive' | 'locked';
-const HISTORY_AUTOSCROLL_TUTORIAL_STEP_IDS = new Set(['daily_highlights_history']);
-
 function formatWeekdayLabel(date: Date): string {
   return new Intl.DateTimeFormat('en-US', { weekday: 'short' }).format(date);
 }
@@ -63,10 +61,13 @@ function formatImportantStatus(status: ImportantHistoryStatus): string {
   return status === 'missed' ? 'Missed' : status === 'done-late' ? 'Done late' : 'Completed';
 }
 
-export function HistoryScreen() {
+type HistoryScreenProps = {
+  scrollToTopSignal?: number;
+};
+
+export function HistoryScreen({ scrollToTopSignal = 0 }: HistoryScreenProps) {
   const { colors } = useAppTheme();
   const styles = useMemo(() => createStyles(colors), [colors]);
-  const { height: windowHeight } = useWindowDimensions();
   const navigation = useNavigation<NativeStackNavigationProp<RootStackParamList>>();
   const tutorial = usePostOnboardingTutorial();
   const isHistoryHighlightsTutorialStep =
@@ -145,9 +146,14 @@ export function HistoryScreen() {
   const isPopupOpen = reflectionPopup !== null || weekSummaryPopup !== null;
   useBlurActiveElementOnWeb(isPopupOpen);
   const mainScrollRef = useRef<ScrollView>(null);
-  const scrollOffsetRef = useRef(0);
-  const lastTutorialAutoScrollRef = useRef<{ stepId: string; targetOffset: number } | null>(null);
   const popupAnim = useRef(new Animated.Value(0)).current;
+
+  useEffect(() => {
+    if (scrollToTopSignal <= 0) {
+      return;
+    }
+    mainScrollRef.current?.scrollTo({ y: 0, animated: true });
+  }, [scrollToTopSignal]);
 
   useEffect(() => {
     if (!isPopupOpen) {
@@ -238,6 +244,17 @@ export function HistoryScreen() {
       screen,
     });
 
+    if (isFreeTier) {
+      queuePaywallPrompt({
+        source: 'limit',
+        surface: 'fullscreen',
+        featureKey: 'history_full',
+        screen,
+        requestedAtISO: nowISO,
+      });
+      return;
+    }
+
     const surface = canShowFullScreenPaywall(nowISO)
       ? 'fullscreen'
       : canShowInlinePaywall(nowISO)
@@ -257,12 +274,24 @@ export function HistoryScreen() {
     }
   };
 
+  const promptUpgradeForHistoryLockedSurface = (payload: { surfaceId: string; screen: string }) => {
+    trackEvent('locked_surface_tapped', {
+      surface_id: payload.surfaceId,
+      feature_key: 'history_full',
+      screen: payload.screen,
+    });
+    promptUpgradeForHistory(payload.screen);
+  };
+
   const moveWeek = (deltaWeeks: number) => {
     const nextWeekStartISO = toDateISO(addDays(selectedWeekStart, deltaWeeks * 7));
     const nextWeekEndISO = toDateISO(addDays(parseDateISO(nextWeekStartISO), 6));
     if (nextWeekEndISO < historyWindowStartISO) {
       if (isFreeTier) {
-        promptUpgradeForHistory('history_week_nav');
+        promptUpgradeForHistoryLockedSurface({
+          surfaceId: 'history_week_nav_locked',
+          screen: 'history_week_nav',
+        });
         return;
       }
       trackEvent('pro_feature_used', {
@@ -302,7 +331,10 @@ export function HistoryScreen() {
       return;
     }
     if (isWeekFullyLocked) {
-      promptUpgradeForHistory('history_week_summary');
+      promptUpgradeForHistoryLockedSurface({
+        surfaceId: 'history_week_summary_locked',
+        screen: 'history_week_summary',
+      });
       return;
     }
 
@@ -337,62 +369,11 @@ export function HistoryScreen() {
     })();
   };
 
-  useEffect(() => {
-    if (tutorial.tutorialState.status !== 'in-progress') {
-      lastTutorialAutoScrollRef.current = null;
-      return;
-    }
-
-    const stepId = tutorial.tutorialState.currentStepId;
-    if (!HISTORY_AUTOSCROLL_TUTORIAL_STEP_IDS.has(stepId)) {
-      lastTutorialAutoScrollRef.current = null;
-      return;
-    }
-
-    const anchorRect = tutorial.activeAnchorRect;
-    if (!anchorRect) {
-      return;
-    }
-
-    const targetCenterY = windowHeight * 0.52;
-    const anchorCenterY = anchorRect.y + anchorRect.height / 2;
-    const delta = anchorCenterY - targetCenterY;
-    if (Math.abs(delta) < 24) {
-      return;
-    }
-
-    const nextOffset = Math.max(0, scrollOffsetRef.current + delta);
-    const last = lastTutorialAutoScrollRef.current;
-    if (last && last.stepId === stepId && Math.abs(last.targetOffset - nextOffset) < 8) {
-      return;
-    }
-
-    lastTutorialAutoScrollRef.current = {
-      stepId,
-      targetOffset: nextOffset,
-    };
-    requestAnimationFrame(() => {
-      mainScrollRef.current?.scrollTo({ y: nextOffset, animated: true });
-    });
-  }, [
-    tutorial.activeAnchorRect?.height,
-    tutorial.activeAnchorRect?.width,
-    tutorial.activeAnchorRect?.x,
-    tutorial.activeAnchorRect?.y,
-    tutorial.tutorialState.currentStepId,
-    tutorial.tutorialState.status,
-    windowHeight,
-  ]);
-
   return (
     <SafeAreaView edges={['top', 'left', 'right']} style={styles.safeArea}>
       <ScrollView
         ref={mainScrollRef}
         contentContainerStyle={styles.content}
-        onScroll={(event) => {
-          scrollOffsetRef.current = event.nativeEvent.contentOffset.y;
-        }}
-        scrollEventThrottle={16}
       >
         <View style={styles.headerRow}>
           <Text style={[styles.header, { fontFamily: fontWeightFamily(fontFamily, 'bold') }]}>History</Text>
@@ -418,29 +399,47 @@ export function HistoryScreen() {
             </Pressable>
           </View>
 
-          <View style={styles.weekSummaryCard}>
-            <Text style={[styles.weekCompletedValue, { fontFamily: fontWeightFamily(fontFamily, 'bold') }]}>
-              {weekCompletedTaskCount}
-            </Text>
-            <Text style={[styles.weekCompletedMeta, { fontFamily }]}>completed tasks this week</Text>
-            <Pressable onPress={openWeekSummary} disabled={isWeekSummaryLoading} style={styles.summaryButton}>
-              <Text style={[styles.summaryButtonText, { fontFamily: fontWeightFamily(fontFamily, 'semiBold') }]}>
-                {isWeekSummaryLoading ? 'Generating sketch...' : 'Summarize this week'}
+          {!isFreeTier && state.settings.showWeekSummarySection ? (
+            <View style={styles.weekSummaryCard}>
+              <Text style={[styles.weekCompletedValue, { fontFamily: fontWeightFamily(fontFamily, 'bold') }]}>
+                {weekCompletedTaskCount}
               </Text>
-            </Pressable>
-          </View>
+              <Text style={[styles.weekCompletedMeta, { fontFamily }]}>completed tasks this week</Text>
+              <Pressable onPress={openWeekSummary} disabled={isWeekSummaryLoading} style={styles.summaryButton}>
+                <Text style={[styles.summaryButtonText, { fontFamily: fontWeightFamily(fontFamily, 'semiBold') }]}>
+                  {isWeekSummaryLoading ? 'Generating sketch...' : 'Summarize this week'}
+                </Text>
+              </Pressable>
+            </View>
+          ) : null}
         </View>
 
-        {isFreeTier && hasLockedDaysInWeek ? (
-          <Pressable onPress={() => promptUpgradeForHistory('history_lock_banner')} style={styles.lockedHistoryCard}>
+        {isFreeTier ? (
+          <Pressable
+            onPress={() =>
+              promptUpgradeForHistoryLockedSurface({
+                surfaceId: 'history_lock_banner',
+                screen: 'history_lock_banner',
+              })
+            }
+            style={styles.lockedHistoryCard}
+            accessibilityRole="button"
+            accessibilityLabel="History is locked. Upgrade to Pro."
+          >
+            <View style={styles.lockedHistoryPill}>
+              <LockClosedIcon color={colors.textSecondary} size={12} strokeWidth={2.6} />
+              <Text style={[styles.lockedHistoryPillText, { fontFamily }]}>Feature locked</Text>
+            </View>
             <Text style={[styles.lockedHistoryTitle, { fontFamily: fontWeightFamily(fontFamily, 'semiBold') }]}>
-              Free shows the last 14 days.
+              Past history is locked.
             </Text>
             <Text style={[styles.lockedHistoryBody, { fontFamily }]}>
-              Pro unlocks full history so you can review real trends, not snapshots.
+              {hasLockedDaysInWeek
+                ? 'Free shows 14 days. Pro unlocks your full timeline.'
+                : 'Unlock full history now so older weeks stay visible as your streak grows.'}
             </Text>
             <Text style={[styles.lockedHistoryCta, { fontFamily: fontWeightFamily(fontFamily, 'semiBold') }]}>
-              Start 7-day Pro trial
+              Upgrade to Pro
             </Text>
           </Pressable>
         ) : null}
@@ -456,6 +455,11 @@ export function HistoryScreen() {
               <React.Fragment key={section.id}>
                 <View style={styles.tasksSection}>
                   <Text style={[styles.tasksSectionTitle, { fontFamily: fontWeightFamily(fontFamily, 'semiBold') }]}>Tasks</Text>
+                  {isFreeTier && hasLockedDaysInWeek ? (
+                    <Text style={[styles.lockedHistoryHint, { fontFamily }]}>
+                      Unlock full history to review older weeks and long-term patterns.
+                    </Text>
+                  ) : null}
                   {taskRows.length === 0 ? (
                     <View style={styles.emptyCard}>
                       <Text style={[styles.emptyTitle, { fontFamily: fontWeightFamily(fontFamily, 'semiBold') }]}>
@@ -568,8 +572,15 @@ export function HistoryScreen() {
                           <View key={`reflection-${dateISO}`} style={styles.taskStripDayCell}>
                             {isLockedDate ? (
                               <Pressable
-                                onPress={() => promptUpgradeForHistory('history_reflection_locked_day')}
+                                onPress={() =>
+                                  promptUpgradeForHistoryLockedSurface({
+                                    surfaceId: 'history_reflection_locked_day',
+                                    screen: 'history_reflection_locked_day',
+                                  })
+                                }
                                 style={[styles.taskStripDayCircle, styles.taskStripDayCircleLocked]}
+                                accessibilityRole="button"
+                                accessibilityLabel="Locked history day. Upgrade to Pro."
                               />
                             ) : highlightText || wentPoorlyText ? (
                               <View style={styles.highlightsDayStack}>
@@ -821,14 +832,30 @@ function createStyles(colors: ThemeColors) {
       borderRadius: radii.input,
       borderWidth: 1,
       borderColor: colors.border,
-      backgroundColor: colors.surfaceSoft,
+      backgroundColor: colors.surface,
       paddingHorizontal: spacing.sm,
       paddingVertical: compactY(spacing.sm),
       gap: 4,
     },
+    lockedHistoryPill: {
+      alignSelf: 'flex-start',
+      flexDirection: 'row',
+      alignItems: 'center',
+      gap: 4,
+      borderRadius: 999,
+      borderWidth: 1,
+      borderColor: colors.border,
+      backgroundColor: colors.surfaceSoft,
+      paddingHorizontal: 8,
+      paddingVertical: 2,
+    },
+    lockedHistoryPillText: {
+      color: colors.textSecondary,
+      fontSize: 11,
+    },
     lockedHistoryTitle: {
       color: colors.textPrimary,
-      fontSize: 14,
+      fontSize: 15,
     },
     lockedHistoryBody: {
       color: colors.textSecondary,
@@ -837,8 +864,15 @@ function createStyles(colors: ThemeColors) {
     },
     lockedHistoryCta: {
       color: colors.accent,
-      fontSize: 12,
+      fontSize: 13,
       marginTop: 2,
+    },
+    lockedHistoryHint: {
+      marginTop: 3,
+      marginBottom: 8,
+      color: colors.textSecondary,
+      fontSize: 12,
+      lineHeight: 16,
     },
     weekRange: {
       color: colors.textSecondary,

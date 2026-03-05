@@ -1,17 +1,17 @@
 import { serve } from 'https://deno.land/std@0.224.0/http/server.ts';
 import { createClient } from 'https://esm.sh/@supabase/supabase-js@2.57.4';
-
-const corsHeaders = {
-  'Access-Control-Allow-Origin': '*',
-  'Access-Control-Allow-Headers': 'authorization, x-client-info, apikey, content-type',
-  'Access-Control-Allow-Methods': 'POST, OPTIONS',
-};
+import { createCorsPolicy } from '../_shared/cors.ts';
 
 type JsonRecord = Record<string, unknown>;
 
 function cleanText(value: unknown): string {
   return typeof value === 'string' ? value.trim() : '';
 }
+
+const corsPolicy = createCorsPolicy({
+  allowedOriginsEnv: cleanText(Deno.env.get('CORS_ORIGINS')),
+  allowedMethods: ['POST', 'OPTIONS'],
+});
 
 function truncateText(value: unknown, maxLength: number): string | undefined {
   const normalized = cleanText(value);
@@ -41,11 +41,11 @@ function toPositiveInt(value: unknown, fallback: number): number {
   return Math.floor(parsed);
 }
 
-function jsonResponse(status: number, payload: Record<string, unknown>): Response {
+function jsonResponse(status: number, payload: Record<string, unknown>, origin: string | null): Response {
   return new Response(JSON.stringify(payload), {
     status,
     headers: {
-      ...corsHeaders,
+      ...corsPolicy.buildHeaders(origin),
       'Content-Type': 'application/json',
     },
   });
@@ -129,12 +129,22 @@ async function maybeSendAlertEmail(input: {
 }
 
 serve(async (request: Request) => {
+  const origin = request.headers.get('origin');
+  const respond = (status: number, payload: Record<string, unknown>) =>
+    jsonResponse(status, payload, origin);
+
   if (request.method === 'OPTIONS') {
-    return new Response('ok', { headers: corsHeaders });
+    return corsPolicy.preflightResponse(origin);
+  }
+  if (corsPolicy.isMisconfigured) {
+    return respond(500, { error: 'Invalid CORS configuration.' });
+  }
+  if (!corsPolicy.isOriginAllowed(origin)) {
+    return respond(403, { error: 'Origin not allowed by CORS policy.' });
   }
 
   if (request.method !== 'POST') {
-    return jsonResponse(405, {
+    return respond(405, {
       error: 'Method not allowed.',
     });
   }
@@ -145,7 +155,7 @@ serve(async (request: Request) => {
   const supabaseServiceRoleKey = cleanText(Deno.env.get('SUPABASE_SERVICE_ROLE_KEY'));
   if (!supabaseUrl || !supabaseAnonKey || !supabaseServiceRoleKey) {
     console.error('[ai-report] missing-config', { requestId });
-    return jsonResponse(500, {
+    return respond(500, {
       error: 'Supabase configuration is missing.',
       requestId,
     });
@@ -153,7 +163,7 @@ serve(async (request: Request) => {
 
   const accessToken = getBearerToken(request.headers.get('authorization'));
   if (!accessToken) {
-    return jsonResponse(401, {
+    return respond(401, {
       error: 'Missing bearer token.',
       requestId,
     });
@@ -163,14 +173,14 @@ serve(async (request: Request) => {
   try {
     const parsed = parseJsonRecord(await request.json());
     if (!parsed) {
-      return jsonResponse(400, {
+      return respond(400, {
         error: 'Request body must be a JSON object.',
         requestId,
       });
     }
     body = parsed;
   } catch {
-    return jsonResponse(400, {
+    return respond(400, {
       error: 'Request body must be valid JSON.',
       requestId,
     });
@@ -195,7 +205,7 @@ serve(async (request: Request) => {
       requestId,
       errorClass: userError?.name ?? 'auth_error',
     });
-    return jsonResponse(401, {
+    return respond(401, {
       error: 'Could not verify user session.',
       requestId,
     });
@@ -211,7 +221,7 @@ serve(async (request: Request) => {
   const platform = truncateText(body.platform, 24);
 
   if (!reason || !assistantMessage) {
-    return jsonResponse(400, {
+    return respond(400, {
       error: 'reason and assistantMessage are required.',
       requestId,
     });
@@ -246,14 +256,14 @@ serve(async (request: Request) => {
       userId,
       errorClass: recentUserCountError.name ?? 'query_error',
     });
-    return jsonResponse(500, {
+    return respond(500, {
       error: 'Could not validate report rate limits.',
       requestId,
     });
   }
 
   if ((recentUserCount ?? 0) >= userLimit) {
-    return jsonResponse(429, {
+    return respond(429, {
       error: 'Too many reports submitted recently. Please try again later.',
       requestId,
     });
@@ -271,14 +281,14 @@ serve(async (request: Request) => {
         requestId,
         errorClass: recentIpCountError.name ?? 'query_error',
       });
-      return jsonResponse(500, {
+      return respond(500, {
         error: 'Could not validate report rate limits.',
         requestId,
       });
     }
 
     if ((recentIpCount ?? 0) >= ipLimit) {
-      return jsonResponse(429, {
+      return respond(429, {
         error: 'Too many reports from this network recently. Please try again later.',
         requestId,
       });
@@ -309,7 +319,7 @@ serve(async (request: Request) => {
       userId,
       errorClass: insertError?.name ?? 'insert_error',
     });
-    return jsonResponse(500, {
+    return respond(500, {
       error: 'Could not submit report.',
       requestId,
     });
@@ -326,7 +336,7 @@ serve(async (request: Request) => {
     appVersion,
   });
 
-  return jsonResponse(200, {
+  return respond(200, {
     ok: true,
     reportId: inserted.id,
     requestId,

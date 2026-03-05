@@ -1,23 +1,26 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
-import { Alert, Pressable, ScrollView, StyleSheet, Switch, Text, TextInput, View, useWindowDimensions } from 'react-native';
+import { Alert, Pressable, ScrollView, StyleSheet, Switch, Text, TextInput, View } from 'react-native';
 import { useNavigation } from '@react-navigation/native';
 import type { NativeStackNavigationProp } from '@react-navigation/native-stack';
 import type { Session } from '@supabase/supabase-js';
-import { ChevronDownIcon, ChevronLeftIcon, ChevronUpIcon } from 'react-native-heroicons/outline';
+import { ChevronDownIcon, ChevronLeftIcon, ChevronUpIcon, LockClosedIcon } from 'react-native-heroicons/outline';
 import { SafeAreaView } from 'react-native-safe-area-context';
 
 import { useBilling } from '../billing';
 import { DeleteConfirmationModal } from '../components/DeleteConfirmationModal';
 import { FieldEditorModal, type TaskEditorDraft } from '../components/FieldEditorModal';
+import { AUTH_PASSWORD_MAX_LENGTH } from '../constants/inputLimits';
 import type { RootStackParamList } from '../navigation/types';
 import { trackEvent } from '../services/analytics';
 import { getFreeLimitErrorMessage } from '../services/freeLimits';
 import { getPaywallCopy } from '../services/monetization';
 import { requestNotificationPermissions, scheduleOneTimeTaskTestNotification } from '../services/notifications';
+import { PLAN_TIER_PREVIEW_OVERRIDE } from '../services/planTierPreview';
 import {
   deleteMyAccount,
   getSupabaseSession,
   isSupabaseConfigured,
+  canSupabaseSessionChangePassword,
   onSupabaseAuthStateChange,
   signOutSupabase,
   updateAccountPassword,
@@ -137,11 +140,6 @@ const HISTORY_SECTION_LABELS: Record<HistoryScreenSectionId, string> = {
   'history-highlights': 'Highlights',
   'history-important-completions': 'Important completions',
 };
-const SETTINGS_AUTOSCROLL_TUTORIAL_STEP_IDS = new Set([
-  'daily_reminders_settings_intro',
-  'finish',
-]);
-
 function moveSection<T>(sections: T[], fromIndex: number, direction: -1 | 1): T[] {
   const targetIndex = fromIndex + direction;
   if (fromIndex < 0 || targetIndex < 0 || fromIndex >= sections.length || targetIndex >= sections.length) {
@@ -157,7 +155,6 @@ function moveSection<T>(sections: T[], fromIndex: number, direction: -1 | 1): T[
 export function SettingsScreen({ onRestartOnboardingForTesting, onRestartTutorialForTesting }: SettingsScreenProps) {
   const { colors, themeMode, themePreference, setThemePreference } = useAppTheme();
   const styles = React.useMemo(() => createStyles(colors), [colors]);
-  const { height: windowHeight } = useWindowDimensions();
   const navigation = useNavigation<NativeStackNavigationProp<RootStackParamList>>();
   const tutorial = usePostOnboardingTutorial();
   const { mode: billingMode, snapshot: entitlementSnapshot } = useBilling();
@@ -173,15 +170,29 @@ export function SettingsScreen({ onRestartOnboardingForTesting, onRestartTutoria
     setDailyCheckinReminderSettings,
     setCloudSyncEnabled,
     setNotificationsEnabled,
+    setSoundEffectsEnabled,
     setTodayScreenSections,
     setHistoryScreenSections,
+    setShowDaySummarySection,
+    setShowWeekSummarySection,
+    setDeveloperPlanTierOverride,
   } = useAppStore();
 
   const fontFamily = state.settings.typographyFontFamily;
   const followsSystemTheme = themePreference === 'system';
   const supabaseConfigured = isSupabaseConfigured();
   const todayISO = toDateISO(new Date());
+  const developerPlanTierOverride = state.monetization.developerPlanTierOverride;
   const isFreeTier = state.monetization.planTier === 'free';
+  const subscriptionStatusText = developerPlanTierOverride
+    ? `Developer override active: ${developerPlanTierOverride.toUpperCase()} tier.`
+    : PLAN_TIER_PREVIEW_OVERRIDE
+    ? `Preview override active: ${PLAN_TIER_PREVIEW_OVERRIDE.toUpperCase()} tier.`
+    : billingMode === 'OFF'
+      ? 'Billing is disabled in this build.'
+      : entitlementSnapshot.isEntitled
+        ? 'Pro access is active.'
+        : 'No active subscription detected.';
   const isSmartRemindersLocked = isFreeTier;
   const forceReminderEditorForTutorial =
     tutorial.tutorialState.status === 'in-progress' &&
@@ -211,9 +222,9 @@ export function SettingsScreen({ onRestartOnboardingForTesting, onRestartTutoria
   const [onboardingResetBusy, setOnboardingResetBusy] = useState(false);
   const [tutorialResetBusy, setTutorialResetBusy] = useState(false);
   const [isCustomizationExpanded, setIsCustomizationExpanded] = useState(false);
+  const [dailyCheckinSectionY, setDailyCheckinSectionY] = useState<number | null>(null);
+  const canChangePassword = !authSession || canSupabaseSessionChangePassword(authSession);
   const mainScrollRef = useRef<ScrollView>(null);
-  const scrollOffsetRef = useRef(0);
-  const lastTutorialAutoScrollRef = useRef<{ stepId: string; targetOffset: number } | null>(null);
 
   useEffect(() => {
     setTimeDrafts(
@@ -268,6 +279,46 @@ export function SettingsScreen({ onRestartOnboardingForTesting, onRestartTutoria
     }
   }, [authSession, setCloudSyncEnabled, state.settings.cloudSyncEnabled]);
 
+  useEffect(() => {
+    if (canChangePassword) {
+      return;
+    }
+    setIsPasswordEditorOpen(false);
+    setNextPassword('');
+    setConfirmPassword('');
+  }, [canChangePassword]);
+
+  useEffect(() => {
+    if (tutorial.tutorialState.status !== 'in-progress') {
+      return;
+    }
+
+    const stepId = tutorial.tutorialState.currentStepId;
+    const isReminderTutorialStep =
+      stepId === 'daily_reminders_settings_intro' ||
+      stepId === 'daily_reminders_count' ||
+      stepId === 'daily_reminders_interval' ||
+      stepId === 'daily_reminders_save';
+
+    if (stepId === 'finish') {
+      requestAnimationFrame(() => {
+        mainScrollRef.current?.scrollTo({ y: 0, animated: true });
+      });
+      return;
+    }
+
+    if (!isReminderTutorialStep || dailyCheckinSectionY === null) {
+      return;
+    }
+
+    requestAnimationFrame(() => {
+      mainScrollRef.current?.scrollTo({
+        y: Math.max(0, dailyCheckinSectionY - spacing.md),
+        animated: true,
+      });
+    });
+  }, [dailyCheckinSectionY, tutorial.tutorialState.currentStepId, tutorial.tutorialState.status]);
+
   const taskDraft = useMemo<TaskEditorDraft | undefined>(() => {
     if (!modalState) {
       return undefined;
@@ -305,6 +356,17 @@ export function SettingsScreen({ onRestartOnboardingForTesting, onRestartTutoria
       limit: gate.limit,
       screen,
     });
+
+    if (isFreeTier) {
+      queuePaywallPrompt({
+        source: 'limit',
+        surface: 'fullscreen',
+        featureKey,
+        screen,
+        requestedAtISO: nowISO,
+      });
+      return;
+    }
 
     const surface = canShowFullScreenPaywall(nowISO)
       ? 'fullscreen'
@@ -518,9 +580,17 @@ export function SettingsScreen({ onRestartOnboardingForTesting, onRestartTutoria
     );
   };
 
+  const openLegalDocument = (type: 'privacy' | 'terms' | 'support') => {
+    navigation.navigate('LegalDocument', { type });
+  };
+
   const handlePasswordUpdate = async () => {
     if (!authSession) {
       Alert.alert('Not signed in', 'Sign in first to update your password.');
+      return;
+    }
+    if (!canSupabaseSessionChangePassword(authSession)) {
+      Alert.alert('Unavailable', 'Password changes are not available for Google sign-in accounts.');
       return;
     }
 
@@ -546,6 +616,30 @@ export function SettingsScreen({ onRestartOnboardingForTesting, onRestartTutoria
     } finally {
       setPasswordBusy(false);
     }
+  };
+
+  const handleSetDeveloperProMode = () => {
+    setDeveloperPlanTierOverride('pro');
+    trackEvent('developer_plan_tier_override_changed', {
+      source: 'settings_testing',
+      override_tier: 'pro',
+    });
+  };
+
+  const handleSetDeveloperFreeMode = () => {
+    setDeveloperPlanTierOverride('free');
+    trackEvent('developer_plan_tier_override_changed', {
+      source: 'settings_testing',
+      override_tier: 'free',
+    });
+  };
+
+  const handleUseBillingPlanTier = () => {
+    setDeveloperPlanTierOverride(undefined);
+    trackEvent('developer_plan_tier_override_changed', {
+      source: 'settings_testing',
+      override_tier: 'none',
+    });
   };
 
   const handleRestartOnboardingForTesting = async () => {
@@ -640,6 +734,37 @@ export function SettingsScreen({ onRestartOnboardingForTesting, onRestartTutoria
     }
   };
 
+  const handlePreviewTaskNotificationAction = () => {
+    const firstOneTimeTask = state.oneTimeTasks.slice().sort(compareOneTimeTasksBySchedule)[0];
+    if (firstOneTimeTask) {
+      navigation.navigate('NotificationTaskAction', {
+        taskId: firstOneTimeTask.id,
+        dateISO: firstOneTimeTask.dateISO,
+        taskType: 'one-time',
+        taskTitle: firstOneTimeTask.title,
+      });
+      return;
+    }
+
+    const firstDailyTask = state.dailyTasks[0];
+    if (firstDailyTask) {
+      navigation.navigate('NotificationTaskAction', {
+        taskId: firstDailyTask.id,
+        dateISO: todayISO,
+        taskType: 'daily',
+        taskTitle: firstDailyTask.title,
+      });
+      return;
+    }
+
+    navigation.navigate('NotificationTaskAction', {
+      taskId: 'notification-preview-task',
+      dateISO: todayISO,
+      taskType: 'one-time',
+      taskTitle: 'Preview task',
+    });
+  };
+
   const handleCloudSyncToggle = () => {
     if (!authSession) {
       Alert.alert('Not signed in', 'Sign in first to use cloud backup.');
@@ -730,62 +855,11 @@ export function SettingsScreen({ onRestartOnboardingForTesting, onRestartTutoria
     </View>
   );
 
-  useEffect(() => {
-    if (tutorial.tutorialState.status !== 'in-progress') {
-      lastTutorialAutoScrollRef.current = null;
-      return;
-    }
-
-    const stepId = tutorial.tutorialState.currentStepId;
-    if (!SETTINGS_AUTOSCROLL_TUTORIAL_STEP_IDS.has(stepId)) {
-      lastTutorialAutoScrollRef.current = null;
-      return;
-    }
-
-    const anchorRect = tutorial.activeAnchorRect;
-    if (!anchorRect) {
-      return;
-    }
-
-    const targetCenterY = windowHeight * 0.52;
-    const anchorCenterY = anchorRect.y + anchorRect.height / 2;
-    const delta = anchorCenterY - targetCenterY;
-    if (Math.abs(delta) < 24) {
-      return;
-    }
-
-    const nextOffset = Math.max(0, scrollOffsetRef.current + delta);
-    const last = lastTutorialAutoScrollRef.current;
-    if (last && last.stepId === stepId && Math.abs(last.targetOffset - nextOffset) < 8) {
-      return;
-    }
-
-    lastTutorialAutoScrollRef.current = {
-      stepId,
-      targetOffset: nextOffset,
-    };
-    requestAnimationFrame(() => {
-      mainScrollRef.current?.scrollTo({ y: nextOffset, animated: true });
-    });
-  }, [
-    tutorial.activeAnchorRect?.height,
-    tutorial.activeAnchorRect?.width,
-    tutorial.activeAnchorRect?.x,
-    tutorial.activeAnchorRect?.y,
-    tutorial.tutorialState.currentStepId,
-    tutorial.tutorialState.status,
-    windowHeight,
-  ]);
-
   return (
     <SafeAreaView edges={['top', 'left', 'right']} style={styles.safeArea}>
       <ScrollView
         ref={mainScrollRef}
         contentContainerStyle={styles.content}
-        onScroll={(event) => {
-          scrollOffsetRef.current = event.nativeEvent.contentOffset.y;
-        }}
-        scrollEventThrottle={16}
       >
         <View style={styles.headerRow}>
           <TutorialAnchor id="settings-back-button">
@@ -833,6 +907,27 @@ export function SettingsScreen({ onRestartOnboardingForTesting, onRestartTutoria
                 setThemePreference(enabled ? 'dark' : 'light');
               }}
               disabled={followsSystemTheme}
+              trackColor={{ false: colors.borderStrong, true: colors.accent }}
+              thumbColor={colors.surface}
+              ios_backgroundColor={colors.borderStrong}
+            />
+          </View>
+          </View>
+        </View>
+
+        <View style={styles.sectionTitleBlock}>
+          <Text style={[styles.sectionTitle, styles.sectionTitleOutside, { fontFamily: fontWeightFamily(fontFamily, 'semiBold') }]}>
+            Sound
+          </Text>
+          <View style={[styles.sectionCard, styles.sectionCardBoxed]}>
+          <View style={styles.toggleRow}>
+            <View style={styles.toggleLabelWrap}>
+              <Text style={[styles.toggleLabel, { fontFamily }]}>Sound effects</Text>
+              <Text style={[styles.toggleDescription, { fontFamily }]}>Play sounds for task actions.</Text>
+            </View>
+            <Switch
+              value={state.settings.soundEffectsEnabled}
+              onValueChange={setSoundEffectsEnabled}
               trackColor={{ false: colors.borderStrong, true: colors.accent }}
               thumbColor={colors.surface}
               ios_backgroundColor={colors.borderStrong}
@@ -916,6 +1011,41 @@ export function SettingsScreen({ onRestartOnboardingForTesting, onRestartTutoria
                   );
                 })}
 
+                {!isFreeTier ? (
+                  <>
+                    <View style={styles.apiDivider} />
+                    <Text style={[styles.customizeGroupTitle, { fontFamily: fontWeightFamily(fontFamily, 'semiBold') }]}>
+                      AI summaries
+                    </Text>
+                    <View style={styles.customizeSectionRow}>
+                      <View style={styles.customizeSectionTextWrap}>
+                        <Text style={[styles.customizeSectionLabel, { fontFamily }]}>Summarize this day</Text>
+                        <Text style={[styles.customizeSectionMeta, { fontFamily }]}>Today screen</Text>
+                      </View>
+                      <Switch
+                        value={state.settings.showDaySummarySection}
+                        onValueChange={setShowDaySummarySection}
+                        trackColor={{ false: colors.borderStrong, true: colors.accent }}
+                        thumbColor={colors.surface}
+                        ios_backgroundColor={colors.borderStrong}
+                      />
+                    </View>
+                    <View style={styles.customizeSectionRow}>
+                      <View style={styles.customizeSectionTextWrap}>
+                        <Text style={[styles.customizeSectionLabel, { fontFamily }]}>Summarize this week</Text>
+                        <Text style={[styles.customizeSectionMeta, { fontFamily }]}>History screen</Text>
+                      </View>
+                      <Switch
+                        value={state.settings.showWeekSummarySection}
+                        onValueChange={setShowWeekSummarySection}
+                        trackColor={{ false: colors.borderStrong, true: colors.accent }}
+                        thumbColor={colors.surface}
+                        ios_backgroundColor={colors.borderStrong}
+                      />
+                    </View>
+                  </>
+                ) : null}
+
                 <View style={styles.apiDivider} />
 
                 <Text style={[styles.customizeGroupTitle, { fontFamily: fontWeightFamily(fontFamily, 'semiBold') }]}>
@@ -996,13 +1126,12 @@ export function SettingsScreen({ onRestartOnboardingForTesting, onRestartTutoria
             <View style={styles.apiDivider} />
 
             <Text style={[styles.toggleLabel, { fontFamily }]}>Subscription status</Text>
-            <Text style={[styles.toggleDescription, { fontFamily }]}>
-              {billingMode === 'OFF'
-                ? 'Billing is disabled in this build.'
-                : entitlementSnapshot.isEntitled
-                  ? 'Pro access is active.'
-                  : 'No active subscription detected.'}
-            </Text>
+            <Text style={[styles.toggleDescription, { fontFamily }]}>{subscriptionStatusText}</Text>
+            {PLAN_TIER_PREVIEW_OVERRIDE ? (
+              <Text style={[styles.toggleDescription, { fontFamily }]}>
+                {`Using EXPO_PUBLIC_PLAN_TIER_PREVIEW=${PLAN_TIER_PREVIEW_OVERRIDE}. Remove it and restart to use real billing status.`}
+              </Text>
+            ) : null}
 
             <View style={styles.apiDivider} />
 
@@ -1023,46 +1152,83 @@ export function SettingsScreen({ onRestartOnboardingForTesting, onRestartTutoria
               />
             </View>
 
+            <View style={styles.apiDivider} />
+
+            <Text style={[styles.toggleLabel, { fontFamily }]}>Legal and support</Text>
+            <Text style={[styles.toggleDescription, { fontFamily }]}>
+              Review policy pages and support contacts used for store compliance.
+            </Text>
             <Pressable
-              onPress={() => setIsPasswordEditorOpen((current) => !current)}
+              onPress={() => {
+                openLegalDocument('privacy');
+              }}
               style={styles.secondaryAction}
-              disabled={passwordBusy || authBusy}
             >
-              <Text style={[styles.secondaryActionText, { fontFamily }]}>
-                {isPasswordEditorOpen ? 'Cancel password change' : 'Change password'}
-              </Text>
+              <Text style={[styles.secondaryActionText, { fontFamily }]}>Open privacy policy</Text>
+            </Pressable>
+            <Pressable
+              onPress={() => {
+                openLegalDocument('terms');
+              }}
+              style={styles.secondaryAction}
+            >
+              <Text style={[styles.secondaryActionText, { fontFamily }]}>Open terms</Text>
+            </Pressable>
+            <Pressable
+              onPress={() => {
+                openLegalDocument('support');
+              }}
+              style={styles.secondaryAction}
+            >
+              <Text style={[styles.secondaryActionText, { fontFamily }]}>Open support options</Text>
             </Pressable>
 
-            {isPasswordEditorOpen ? (
-              <View style={styles.passwordFormWrap}>
-                <TextInput
-                  value={nextPassword}
-                  onChangeText={setNextPassword}
-                  secureTextEntry
-                  editable={!passwordBusy}
-                  autoCapitalize="none"
-                  autoCorrect={false}
-                  placeholder="New password (min 8 chars)"
-                  placeholderTextColor={colors.textSecondary}
-                  style={[styles.authInput, { fontFamily }]}
-                />
-                <TextInput
-                  value={confirmPassword}
-                  onChangeText={setConfirmPassword}
-                  secureTextEntry
-                  editable={!passwordBusy}
-                  autoCapitalize="none"
-                  autoCorrect={false}
-                  placeholder="Confirm new password"
-                  placeholderTextColor={colors.textSecondary}
-                  style={[styles.authInput, { fontFamily }]}
-                />
-                <Pressable onPress={() => void handlePasswordUpdate()} style={styles.primaryAction} disabled={passwordBusy}>
-                  <Text style={[styles.primaryActionText, { fontFamily: fontWeightFamily(fontFamily, 'semiBold') }]}>
-                    {passwordBusy ? 'Saving...' : 'Save password'}
+            {canChangePassword ? (
+              <>
+                <Pressable
+                  onPress={() => setIsPasswordEditorOpen((current) => !current)}
+                  style={styles.secondaryAction}
+                  disabled={passwordBusy || authBusy}
+                >
+                  <Text style={[styles.secondaryActionText, { fontFamily }]}>
+                    {isPasswordEditorOpen ? 'Cancel password change' : 'Change password'}
                   </Text>
                 </Pressable>
-              </View>
+
+                {isPasswordEditorOpen ? (
+                  <View style={styles.passwordFormWrap}>
+                    <TextInput
+                      value={nextPassword}
+                      onChangeText={setNextPassword}
+                      secureTextEntry
+                      editable={!passwordBusy}
+                      autoCapitalize="none"
+                      autoCorrect={false}
+                      maxLength={AUTH_PASSWORD_MAX_LENGTH}
+                      placeholder="New password (min 8 chars)"
+                      placeholderTextColor={colors.textSecondary}
+                      style={[styles.authInput, { fontFamily }]}
+                    />
+                    <TextInput
+                      value={confirmPassword}
+                      onChangeText={setConfirmPassword}
+                      secureTextEntry
+                      editable={!passwordBusy}
+                      autoCapitalize="none"
+                      autoCorrect={false}
+                      maxLength={AUTH_PASSWORD_MAX_LENGTH}
+                      placeholder="Confirm new password"
+                      placeholderTextColor={colors.textSecondary}
+                      style={[styles.authInput, { fontFamily }]}
+                    />
+                    <Pressable onPress={() => void handlePasswordUpdate()} style={styles.primaryAction} disabled={passwordBusy}>
+                      <Text style={[styles.primaryActionText, { fontFamily: fontWeightFamily(fontFamily, 'semiBold') }]}>
+                        {passwordBusy ? 'Saving...' : 'Save password'}
+                      </Text>
+                    </Pressable>
+                  </View>
+                ) : null}
+              </>
             ) : null}
 
             <Pressable onPress={handleDeleteAccount} style={styles.dangerAction} disabled={authBusy}>
@@ -1080,6 +1246,35 @@ export function SettingsScreen({ onRestartOnboardingForTesting, onRestartTutoria
             Testing
           </Text>
           <View style={[styles.sectionCard, styles.sectionCardBoxed]}>
+            <Text style={[styles.toggleLabel, { fontFamily }]}>Developer tier override</Text>
+            <Text style={[styles.toggleDescription, { fontFamily }]}>
+              {`Current effective tier: ${state.monetization.planTier.toUpperCase()}.`}
+            </Text>
+            <Text style={[styles.toggleDescription, { fontFamily }]}>
+              {developerPlanTierOverride
+                ? `Developer override is forcing ${developerPlanTierOverride.toUpperCase()}.`
+                : 'No developer override. Tier follows billing status.'}
+            </Text>
+            {PLAN_TIER_PREVIEW_OVERRIDE ? (
+              <Text style={[styles.toggleDescription, { fontFamily }]}>
+                {`EXPO_PUBLIC_PLAN_TIER_PREVIEW=${PLAN_TIER_PREVIEW_OVERRIDE} is set. Developer override takes priority.`}
+              </Text>
+            ) : null}
+
+            <View style={styles.inlineActions}>
+              <Pressable onPress={handleSetDeveloperProMode} style={styles.primaryAction}>
+                <Text style={[styles.primaryActionText, { fontFamily: fontWeightFamily(fontFamily, 'semiBold') }]}>Set Pro mode</Text>
+              </Pressable>
+              <Pressable onPress={handleSetDeveloperFreeMode} style={styles.secondaryAction}>
+                <Text style={[styles.secondaryActionText, { fontFamily }]}>Set Free mode</Text>
+              </Pressable>
+            </View>
+            <Pressable onPress={handleUseBillingPlanTier} style={styles.secondaryAction}>
+              <Text style={[styles.secondaryActionText, { fontFamily }]}>Use billing tier</Text>
+            </Pressable>
+
+            <View style={styles.apiDivider} />
+
             <Text style={[styles.toggleDescription, { fontFamily }]}>Re-run onboarding flow from the beginning.</Text>
             <Pressable
               onPress={() => void handleRestartOnboardingForTesting()}
@@ -1138,6 +1333,11 @@ export function SettingsScreen({ onRestartOnboardingForTesting, onRestartTutoria
                 {notificationPermissionBusy ? 'Sending test notification...' : 'Send test task notification'}
               </Text>
             </Pressable>
+            <View style={styles.compactActionRow}>
+              <Pressable onPress={handlePreviewTaskNotificationAction} style={styles.compactActionButton}>
+                <Text style={[styles.compactActionButtonText, { fontFamily }]}>Preview quick-complete screen</Text>
+              </Pressable>
+            </View>
           </View>
         </View>
 
@@ -1146,7 +1346,13 @@ export function SettingsScreen({ onRestartOnboardingForTesting, onRestartTutoria
             Daily check-in times
           </Text>
           <TutorialAnchor id="settings-daily-checkin-section">
-            <View style={[styles.sectionCard, styles.sectionCardBoxed]}>
+            <View
+              style={[styles.sectionCard, styles.sectionCardBoxed]}
+              onLayout={(event) => {
+                const nextY = event.nativeEvent.layout.y;
+                setDailyCheckinSectionY((previous) => (previous !== null && Math.abs(previous - nextY) < 1 ? previous : nextY));
+              }}
+            >
 
           {timeDrafts.map((draft, index) => (
             <View key={`time-${index}`} style={styles.timeRow}>
@@ -1182,17 +1388,30 @@ export function SettingsScreen({ onRestartOnboardingForTesting, onRestartTutoria
           {showSmartReminderLockCard ? (
             <>
               <Pressable
-                onPress={() => promptUpgradeForFeature('smart_reminders', 'settings_checkin_times')}
+                onPress={() => {
+                  trackEvent('locked_surface_tapped', {
+                    surface_id: 'settings_smart_reminders_lock_card',
+                    feature_key: 'smart_reminders',
+                    screen: 'settings_checkin_times',
+                  });
+                  promptUpgradeForFeature('smart_reminders', 'settings_checkin_times');
+                }}
                 style={styles.lockedFeatureCard}
+                accessibilityRole="button"
+                accessibilityLabel="Advanced reminders are locked. Upgrade to Pro."
               >
+                <View style={styles.lockedFeaturePill}>
+                  <LockClosedIcon color={colors.textSecondary} size={11} strokeWidth={2.6} />
+                  <Text style={[styles.lockedFeaturePillText, { fontFamily }]}>Feature locked</Text>
+                </View>
                 <Text style={[styles.lockedFeatureTitle, { fontFamily: fontWeightFamily(fontFamily, 'semiBold') }]}>
-                  Basic reminders are active.
+                  Advanced reminders are locked.
                 </Text>
                 <Text style={[styles.lockedFeatureBody, { fontFamily }]}>
-                  Pro unlocks reminder sequences and overdue escalation so tasks do not drift.
+                  Run reminder sequences and overdue escalation so tasks do not drift.
                 </Text>
                 <Text style={[styles.lockedFeatureCta, { fontFamily: fontWeightFamily(fontFamily, 'semiBold') }]}>
-                  Start 7-day Pro trial
+                  Upgrade to Pro
                 </Text>
               </Pressable>
               <Text style={[styles.toggleDescription, { fontFamily }]}>
@@ -1256,7 +1475,7 @@ export function SettingsScreen({ onRestartOnboardingForTesting, onRestartTutoria
             <Pressable onPress={handleAddCheckinTime} style={styles.secondaryAction}>
               <Text style={[styles.secondaryActionText, { fontFamily }]}>Add time</Text>
             </Pressable>
-            <TutorialAnchor id="settings-save-schedule">
+            <TutorialAnchor id="settings-save-schedule" style={styles.inlineActionAnchor}>
               <Pressable
                 onPress={() => {
                   tutorial.recordStepAction('daily_reminders_save');
@@ -1265,7 +1484,7 @@ export function SettingsScreen({ onRestartOnboardingForTesting, onRestartTutoria
                 style={styles.primaryAction}
               >
                 <Text style={[styles.primaryActionText, { fontFamily: fontWeightFamily(fontFamily, 'semiBold') }]}>
-                  Save schedule
+                  Save
                 </Text>
               </Pressable>
             </TutorialAnchor>
@@ -1511,11 +1730,27 @@ function createStyles(colors: ThemeColors) {
       borderWidth: 1,
       borderColor: colors.border,
       borderRadius: radii.input,
-      backgroundColor: colors.surfaceSoft,
+      backgroundColor: colors.surface,
       paddingHorizontal: spacing.sm,
       paddingVertical: spacing.sm,
       gap: 4,
       marginBottom: spacing.xs,
+    },
+    lockedFeaturePill: {
+      alignSelf: 'flex-start',
+      flexDirection: 'row',
+      alignItems: 'center',
+      gap: 4,
+      borderRadius: 999,
+      borderWidth: 1,
+      borderColor: colors.border,
+      backgroundColor: colors.surfaceSoft,
+      paddingHorizontal: 8,
+      paddingVertical: 2,
+    },
+    lockedFeaturePillText: {
+      color: colors.textSecondary,
+      fontSize: 11,
     },
     lockedFeatureTitle: {
       color: colors.textPrimary,
@@ -1608,6 +1843,9 @@ function createStyles(colors: ThemeColors) {
       flexDirection: 'row',
       gap: spacing.sm,
     },
+    inlineActionAnchor: {
+      flex: 1,
+    },
     secondaryAction: {
       flex: 1,
       borderRadius: radii.input,
@@ -1619,6 +1857,22 @@ function createStyles(colors: ThemeColors) {
     secondaryActionText: {
       color: colors.textPrimary,
       fontSize: 14,
+    },
+    compactActionRow: {
+      marginTop: spacing.sm,
+      alignItems: 'flex-start',
+    },
+    compactActionButton: {
+      borderRadius: radii.input,
+      borderWidth: 1,
+      borderColor: colors.border,
+      backgroundColor: colors.surfaceSoft,
+      paddingHorizontal: spacing.sm,
+      paddingVertical: 6,
+    },
+    compactActionButtonText: {
+      color: colors.textSecondary,
+      fontSize: 12,
     },
     primaryActionInline: {
       borderRadius: radii.input,

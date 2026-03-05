@@ -1,7 +1,6 @@
 import AsyncStorage from '@react-native-async-storage/async-storage';
 
 const ONBOARDING_STATE_KEY = 'checkin-onboarding-state-v1';
-const PAYWALL_DELAY_MS = 24 * 60 * 60 * 1000;
 
 export type OnboardingVariant = 'A' | 'B';
 export type NudgeWindow = 'morning' | 'afternoon' | 'evening';
@@ -124,12 +123,6 @@ export async function markOnboardingCompleted(answers?: PersonalizationAnswers):
   });
 }
 
-export async function markPaywallShown(): Promise<OnboardingState> {
-  return updateOnboardingState({
-    paywallShownAtISO: new Date().toISOString(),
-  });
-}
-
 export async function resetOnboardingForTesting(): Promise<OnboardingState> {
   const current = await loadOnboardingState();
   const next: OnboardingState = {
@@ -140,20 +133,4 @@ export async function resetOnboardingForTesting(): Promise<OnboardingState> {
   };
   await saveOnboardingState(next);
   return next;
-}
-
-export function isPaywallDue(state: OnboardingState, now = Date.now()): boolean {
-  if (!state.completedAtISO) {
-    return false;
-  }
-  if (state.paywallShownAtISO) {
-    return false;
-  }
-
-  const installedAt = new Date(state.installedAtISO).getTime();
-  if (Number.isNaN(installedAt)) {
-    return false;
-  }
-
-  return now >= installedAt + PAYWALL_DELAY_MS;
 }

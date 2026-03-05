@@ -22,6 +22,7 @@ import { useSafeAreaInsets, type EdgeInsets } from 'react-native-safe-area-conte
 import { VoiceTaskAssistantFab } from '../components/VoiceTaskAssistantFab';
 import { AiAssistantScreen } from '../screens/AiAssistantScreen';
 import { HistoryScreen } from '../screens/HistoryScreen';
+import { LegalDocumentScreen } from '../screens/LegalDocumentScreen';
 import { NotificationTaskActionScreen } from '../screens/NotificationTaskActionScreen';
 import { SettingsScreen } from '../screens/SettingsScreen';
 import { TodayScreen } from '../screens/TodayScreen';
@@ -61,7 +62,9 @@ type TutorialAwareMainTabsContentProps = {
   styles: ReturnType<typeof createStyles>;
   handleScrollEvent: (event: NativeSyntheticEvent<NativeScrollEvent>) => void;
   openAiTab: () => void;
-  scrollToTab: (tabName: keyof MainTabParamList, animated?: boolean) => void;
+  onTabPress: (tabName: keyof MainTabParamList) => void;
+  scrollToTopSignalByTab: Record<keyof MainTabParamList, number>;
+  aiFooterOpenSignal: number;
 };
 
 function TutorialAwareMainTabsContent({
@@ -74,7 +77,9 @@ function TutorialAwareMainTabsContent({
   styles,
   handleScrollEvent,
   openAiTab,
-  scrollToTab,
+  onTabPress,
+  scrollToTopSignalByTab,
+  aiFooterOpenSignal,
 }: TutorialAwareMainTabsContentProps) {
   const { isInteractionLocked } = usePostOnboardingTutorial();
 
@@ -96,13 +101,16 @@ function TutorialAwareMainTabsContent({
         style={styles.pager}
       >
         <View style={[styles.page, { width }]}>
-          <HistoryScreen />
+          <HistoryScreen scrollToTopSignal={scrollToTopSignalByTab.History} />
         </View>
         <View style={[styles.page, { width }]}>
-          <TodayScreen onOpenAiTab={openAiTab} />
+          <TodayScreen onOpenAiTab={openAiTab} scrollToTopSignal={scrollToTopSignalByTab.Today} />
         </View>
         <View style={[styles.page, { width }]}>
-          <AiAssistantScreen />
+          <AiAssistantScreen
+            scrollToTopSignal={scrollToTopSignalByTab.AI}
+            footerOpenSignal={aiFooterOpenSignal}
+          />
         </View>
       </ScrollView>
 
@@ -124,7 +132,7 @@ function TutorialAwareMainTabsContent({
             <Pressable
               key={tabName}
               style={[styles.tabButton, isActive ? { backgroundColor: activeTabHighlightColor } : null]}
-              onPress={() => scrollToTab(tabName)}
+              onPress={() => onTabPress(tabName)}
               disabled={isInteractionLocked}
             >
               {tabName === 'History' ? <ClockIcon color={iconColor} size={iconSize} strokeWidth={2.1} /> : null}
@@ -169,6 +177,12 @@ function MainTabs({ onActiveTabChange, requestedTab, onRequestedTabHandled }: Ma
   const insets = useSafeAreaInsets();
   const pagerRef = React.useRef<ScrollView>(null);
   const [activeTab, setActiveTab] = React.useState<keyof MainTabParamList>('Today');
+  const [scrollToTopSignalByTab, setScrollToTopSignalByTab] = React.useState<Record<keyof MainTabParamList, number>>({
+    History: 0,
+    Today: 0,
+    AI: 0,
+  });
+  const [aiFooterOpenSignal, setAiFooterOpenSignal] = React.useState(0);
   const { getNavigationIntent, acknowledgeNavigationIntent } = usePostOnboardingTutorial();
   const handledIntentIdRef = React.useRef<string | null>(null);
 
@@ -216,6 +230,21 @@ function MainTabs({ onActiveTabChange, requestedTab, onRequestedTabHandled }: Ma
     scrollToTab('AI');
   }, [scrollToTab]);
 
+  const handleTabPress = React.useCallback(
+    (tabName: keyof MainTabParamList) => {
+      if (tabName === 'AI') {
+        setAiFooterOpenSignal((previous) => previous + 1);
+      } else {
+        setScrollToTopSignalByTab((previous) => ({
+          ...previous,
+          [tabName]: previous[tabName] + 1,
+        }));
+      }
+      scrollToTab(tabName);
+    },
+    [scrollToTab]
+  );
+
   React.useEffect(() => {
     onActiveTabChange(activeTab);
   }, [activeTab, onActiveTabChange]);
@@ -253,7 +282,9 @@ function MainTabs({ onActiveTabChange, requestedTab, onRequestedTabHandled }: Ma
       styles={styles}
       handleScrollEvent={handleScrollEvent}
       openAiTab={openAiTab}
-      scrollToTab={scrollToTab}
+      onTabPress={handleTabPress}
+      scrollToTopSignalByTab={scrollToTopSignalByTab}
+      aiFooterOpenSignal={aiFooterOpenSignal}
     />
   );
 }
@@ -337,6 +368,14 @@ function TutorialAwareStack({
           )}
         </Stack.Screen>
         <Stack.Screen
+          name="LegalDocument"
+          options={{
+            headerShown: false,
+          }}
+        >
+          {() => <LegalDocumentScreen />}
+        </Stack.Screen>
+        <Stack.Screen
           name="NotificationTaskAction"
           options={{
             headerShown: false,
@@ -364,6 +403,9 @@ export function AppNavigator({
   const [requestedTab, setRequestedTab] = React.useState<keyof MainTabParamList | null>(null);
   const activeSurface = React.useMemo(() => {
     if (activeRouteName === 'Settings') {
+      return 'settings' as const;
+    }
+    if (activeRouteName === 'LegalDocument') {
       return 'settings' as const;
     }
     if (activeRouteName === 'NotificationTaskAction') {
@@ -395,7 +437,12 @@ export function AppNavigator({
 
   const handleNavigationStateChange = React.useCallback(() => {
     const nextRoute = navigationRef.getCurrentRoute()?.name;
-    if (nextRoute === 'MainTabs' || nextRoute === 'Settings' || nextRoute === 'NotificationTaskAction') {
+    if (
+      nextRoute === 'MainTabs' ||
+      nextRoute === 'Settings' ||
+      nextRoute === 'LegalDocument' ||
+      nextRoute === 'NotificationTaskAction'
+    ) {
       setActiveRouteName(nextRoute);
     }
   }, [navigationRef]);

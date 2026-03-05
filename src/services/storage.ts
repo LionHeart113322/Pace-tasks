@@ -132,6 +132,8 @@ function sanitizeMonetizationState(value: unknown): MonetizationState {
   const raw = value as Partial<MonetizationState>;
   return {
     planTier: sanitizePlanTier(raw.planTier),
+    developerPlanTierOverride:
+      raw.developerPlanTierOverride === undefined ? undefined : sanitizePlanTier(raw.developerPlanTierOverride),
     usageCounters: sanitizeUsageCounters(raw.usageCounters),
     paywallPromptState: sanitizePaywallPromptState(raw.paywallPromptState),
   };
@@ -444,6 +446,15 @@ function migrateFromLegacy(raw: Record<string, unknown>): AppState {
           : undefined,
       todayScreenSections: normalizedLegacyTodayScreenSections,
       historyScreenSections: normalizedLegacyHistoryScreenSections,
+      showDaySummarySection:
+        typeof legacySettings.showDaySummarySection === 'boolean'
+          ? legacySettings.showDaySummarySection
+          : DEFAULT_SETTINGS.showDaySummarySection,
+      showWeekSummarySection:
+        typeof legacySettings.showWeekSummarySection === 'boolean'
+          ? legacySettings.showWeekSummarySection
+          : DEFAULT_SETTINGS.showWeekSummarySection,
+      soundEffectsEnabled: DEFAULT_SETTINGS.soundEffectsEnabled,
     },
     monetization: sanitizeMonetizationState(undefined),
     dailyTasks,
@@ -579,6 +590,18 @@ export function normalizeAppState(input: unknown): AppState {
           : undefined,
       todayScreenSections: normalizedTodayScreenSections,
       historyScreenSections: normalizedHistoryScreenSections,
+      showDaySummarySection:
+        typeof settings.showDaySummarySection === 'boolean'
+          ? settings.showDaySummarySection
+          : DEFAULT_SETTINGS.showDaySummarySection,
+      showWeekSummarySection:
+        typeof settings.showWeekSummarySection === 'boolean'
+          ? settings.showWeekSummarySection
+          : DEFAULT_SETTINGS.showWeekSummarySection,
+      soundEffectsEnabled:
+        typeof settings.soundEffectsEnabled === 'boolean'
+          ? settings.soundEffectsEnabled
+          : DEFAULT_SETTINGS.soundEffectsEnabled,
     },
     monetization: sanitizeMonetizationState(raw.monetization),
     dailyTasks,

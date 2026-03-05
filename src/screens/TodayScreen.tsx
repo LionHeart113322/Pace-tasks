@@ -1,5 +1,15 @@
-import React, { useEffect, useMemo, useRef, useState } from 'react';
-import { ActivityIndicator, Alert, Modal, Pressable, ScrollView, StyleSheet, Text, TextInput, View, useWindowDimensions } from 'react-native';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import {
+  ActivityIndicator,
+  Alert,
+  Modal,
+  Pressable,
+  ScrollView,
+  StyleSheet,
+  Text,
+  TextInput,
+  View,
+} from 'react-native';
 import { useNavigation } from '@react-navigation/native';
 import type { NativeStackNavigationProp } from '@react-navigation/native-stack';
 import {
@@ -18,15 +28,20 @@ import { ChecklistCard } from '../components/ChecklistCard';
 import { DeleteConfirmationModal } from '../components/DeleteConfirmationModal';
 import { FieldEditorModal, type TaskEditorDraft } from '../components/FieldEditorModal';
 import { UndoToast } from '../components/UndoToast';
+import { AI_MESSAGE_MAX_LENGTH } from '../constants/inputLimits';
 import type { RootStackParamList } from '../navigation/types';
 import { trackEvent } from '../services/analytics';
 import { fetchDaySketchSummary, fetchEasyStartHint, fetchPlaceholderAiReply } from '../services/aiAssistant';
+import { AiRequestError } from '../services/aiClient';
+import { getLockedFeatureCopy } from '../services/monetization';
+import { playSoundEffect } from '../services/soundEffects';
 import { type DeletedDailyTaskSnapshot, type DeletedOneTimeTaskSnapshot, useAppStore } from '../store/AppStore';
 import { buildShadowStyle, colorWithAlpha } from '../theme/shadow';
 import { fontWeightFamily, radii, spacing, type ThemeColors, useAppTheme } from '../theme/theme';
 import { TutorialAnchor } from '../tutorial/postOnboarding/TutorialAnchor';
 import { usePostOnboardingTutorial } from '../tutorial/postOnboarding/usePostOnboardingTutorial';
 import type { DailyTask, OneTimeTask, TaskType, TodayScreenSectionId } from '../types/models';
+import { nextTaskState } from '../types/models';
 import {
   DEFAULT_TASK_REMINDER_COUNT,
   DEFAULT_TASK_REMINDER_INTERVAL_MINUTES,
@@ -63,13 +78,7 @@ const ONE_TIME_MODAL_TUTORIAL_STEP_IDS = new Set([
   'one_time_important',
   'one_time_save_task',
 ]);
-const TODAY_AUTOSCROLL_TUTORIAL_STEP_IDS = new Set([
-  'daily_add_task',
-  'one_time_add_task',
-  'one_time_behavior',
-  'need_help',
-  'daily_highlights_today',
-]);
+const DELETE_UNDO_DURATION_MS = 10_000;
 
 type TaskModalState =
   | { mode: 'create-daily' }
@@ -89,7 +98,20 @@ type HelpTargetTask = {
 
 type TodayScreenProps = {
   onOpenAiTab: () => void;
+  scrollToTopSignal?: number;
 };
+
+function buildTaskHelpChatTitle(taskTitle: string): string {
+  const title = taskTitle.trim();
+  const stamp = new Intl.DateTimeFormat('en-US', {
+    month: 'short',
+    day: 'numeric',
+    hour: 'numeric',
+    minute: '2-digit',
+  }).format(new Date());
+  const label = title.length > 0 ? `Task help: ${title}` : 'Task help';
+  return `${label} - ${stamp}`;
+}
 
 function buildTaskSubtitle(
   task: { important: boolean; dueTime?: { hour: number; minute: number }; dateISO?: string },
@@ -138,10 +160,9 @@ function createEmptyTaskDraft(taskType: 'daily' | 'one-time', dateISO: string): 
   };
 }
 
-export function TodayScreen({ onOpenAiTab }: TodayScreenProps) {
+export function TodayScreen({ onOpenAiTab, scrollToTopSignal = 0 }: TodayScreenProps) {
   const { colors } = useAppTheme();
   const styles = useMemo(() => createStyles(colors), [colors]);
-  const { height: windowHeight } = useWindowDimensions();
   const tutorial = usePostOnboardingTutorial();
   const navigation = useNavigation<NativeStackNavigationProp<RootStackParamList>>();
   const {
@@ -183,23 +204,22 @@ export function TodayScreen({ onOpenAiTab }: TodayScreenProps) {
   const [daySummaryPopup, setDaySummaryPopup] = useState<{ title: string; text: string } | null>(null);
   const [dailyDeleteUndo, setDailyDeleteUndo] = useState<{
     snapshots: DeletedDailyTaskSnapshot[];
-    timerKey: number;
+    expiresAtMs: number;
   } | null>(null);
   const [oneTimeDeleteUndo, setOneTimeDeleteUndo] = useState<{
     snapshots: DeletedOneTimeTaskSnapshot[];
-    timerKey: number;
+    expiresAtMs: number;
   } | null>(null);
   const [pendingDailyDeleteTask, setPendingDailyDeleteTask] = useState<DailyTask | null>(null);
   const [pendingOneTimeDeleteTask, setPendingOneTimeDeleteTask] = useState<OneTimeTask | null>(null);
   useBlurActiveElementOnWeb(helpTargetTask !== null || daySummaryPopup !== null);
   const mainScrollRef = useRef<ScrollView>(null);
   const dropdownScrollRef = useRef<ScrollView>(null);
-  const scrollOffsetRef = useRef(0);
   const previousTutorialStepIdRef = useRef<string | null>(null);
-  const lastTutorialAutoScrollRef = useRef<{ stepId: string; targetOffset: number } | null>(null);
   const fontFamily = state.settings.typographyFontFamily;
   const isSmartReminderLocked = state.monetization.planTier === 'free';
   const isAiLocked = state.monetization.planTier === 'free';
+  const aiLockedCopy = getLockedFeatureCopy('ai_coach');
   const isTutorialInteractionLocked = tutorial.isInteractionLocked;
   const isDailyHighlightsTutorialStep =
     tutorial.tutorialState.status === 'in-progress' && tutorial.tutorialState.currentStepId === 'daily_highlights_today';
@@ -219,10 +239,7 @@ export function TodayScreen({ onOpenAiTab }: TodayScreenProps) {
   const wentPoorlyIconId: ChallengeIconId = selectedDayLog?.dayWentPoorlyIconId ?? DEFAULT_CHALLENGE_ICON_ID;
 
   const dailyTasks = useMemo(() => getResolvedDailyTasksForDate(selectedDateISO), [getResolvedDailyTasksForDate, selectedDateISO]);
-  const oneTimeTasks = useMemo(
-    () => getOneTimeTasksForDate(selectedDateISO).slice().sort(compareOneTimeTasksBySchedule),
-    [getOneTimeTasksForDate, selectedDateISO]
-  );
+  const oneTimeTasks = useMemo(() => getOneTimeTasksForDate(selectedDateISO), [getOneTimeTasksForDate, selectedDateISO]);
   const upcomingOneTimeTasks = useMemo(
     () => state.oneTimeTasks.filter((task) => task.dateISO > todayISO).sort(compareOneTimeTasksBySchedule),
     [state.oneTimeTasks, todayISO]
@@ -274,6 +291,15 @@ export function TodayScreen({ onOpenAiTab }: TodayScreenProps) {
       dropdownScrollRef.current?.scrollTo({ y: targetOffset, animated: false });
     });
   }, [dateDropdownOptions, isDateDropdownOpen, selectedDateISO]);
+
+  useEffect(() => {
+    if (scrollToTopSignal <= 0) {
+      return;
+    }
+    setIsDateDropdownOpen(false);
+    setIsHelpSelectMode(false);
+    mainScrollRef.current?.scrollTo({ y: 0, animated: true });
+  }, [scrollToTopSignal]);
 
   const moveDateByDays = (offset: number) => {
     setSelectedDateISO((previousDateISO) => {
@@ -401,53 +427,6 @@ export function TodayScreen({ onOpenAiTab }: TodayScreenProps) {
     setIsDateDropdownOpen(false);
   }, [isHelpSelectMode, tutorial.tutorialState.currentStepId, tutorial.tutorialState.status]);
 
-  useEffect(() => {
-    if (tutorial.tutorialState.status !== 'in-progress') {
-      lastTutorialAutoScrollRef.current = null;
-      return;
-    }
-
-    const stepId = tutorial.tutorialState.currentStepId;
-    if (!TODAY_AUTOSCROLL_TUTORIAL_STEP_IDS.has(stepId)) {
-      lastTutorialAutoScrollRef.current = null;
-      return;
-    }
-
-    const anchorRect = tutorial.activeAnchorRect;
-    if (!anchorRect) {
-      return;
-    }
-
-    const targetCenterY = windowHeight * 0.52;
-    const anchorCenterY = anchorRect.y + anchorRect.height / 2;
-    const delta = anchorCenterY - targetCenterY;
-    if (Math.abs(delta) < 24) {
-      return;
-    }
-
-    const nextOffset = Math.max(0, scrollOffsetRef.current + delta);
-    const last = lastTutorialAutoScrollRef.current;
-    if (last && last.stepId === stepId && Math.abs(last.targetOffset - nextOffset) < 8) {
-      return;
-    }
-
-    lastTutorialAutoScrollRef.current = {
-      stepId,
-      targetOffset: nextOffset,
-    };
-    requestAnimationFrame(() => {
-      mainScrollRef.current?.scrollTo({ y: nextOffset, animated: true });
-    });
-  }, [
-    tutorial.activeAnchorRect?.height,
-    tutorial.activeAnchorRect?.width,
-    tutorial.activeAnchorRect?.x,
-    tutorial.activeAnchorRect?.y,
-    tutorial.tutorialState.currentStepId,
-    tutorial.tutorialState.status,
-    windowHeight,
-  ]);
-
   const onSaveTask = (draft: TaskEditorDraft) => {
     if (!modalState) {
       return undefined;
@@ -461,7 +440,7 @@ export function TodayScreen({ onOpenAiTab }: TodayScreenProps) {
     const reminderCount = isSmartReminderLocked ? 1 : draft.reminderCount;
 
     if (modalState.mode === 'create-daily') {
-      const createdTaskId = addDailyTask({
+      const result = addDailyTask({
         title: draft.title,
         important: draft.important,
         dueTime: draft.hasDueTime ? draft.dueTime : undefined,
@@ -470,7 +449,10 @@ export function TodayScreen({ onOpenAiTab }: TodayScreenProps) {
         reminderIntervalMinutes: draft.reminderIntervalMinutes,
         enabledWeekdays: draft.enabledWeekdays,
       });
-      return createdTaskId;
+      if (result.ok) {
+        playSoundEffect('taskCreate');
+      }
+      return result;
     }
 
     if (modalState.mode === 'create-one-time') {
@@ -478,7 +460,7 @@ export function TodayScreen({ onOpenAiTab }: TodayScreenProps) {
         Alert.alert('Invalid date', 'Please use YYYY-MM-DD.');
         return undefined;
       }
-      return addOneTimeTask({
+      const result = addOneTimeTask({
         title: draft.title,
         important: draft.important,
         dueTime: draft.hasDueTime ? draft.dueTime : undefined,
@@ -487,6 +469,10 @@ export function TodayScreen({ onOpenAiTab }: TodayScreenProps) {
         reminderIntervalMinutes: draft.reminderIntervalMinutes,
         dateISO: draft.dateISO,
       });
+      if (result.ok) {
+        playSoundEffect('taskCreate');
+      }
+      return result;
     }
 
     if (modalState.mode === 'edit-daily') {
@@ -544,9 +530,10 @@ export function TodayScreen({ onOpenAiTab }: TodayScreenProps) {
     if (!snapshot) {
       return;
     }
+    playSoundEffect('taskDelete');
     setDailyDeleteUndo((previous) => ({
       snapshots: [...(previous?.snapshots ?? []), snapshot],
-      timerKey: Date.now(),
+      expiresAtMs: Date.now() + DELETE_UNDO_DURATION_MS,
     }));
   };
 
@@ -566,22 +553,24 @@ export function TodayScreen({ onOpenAiTab }: TodayScreenProps) {
     if (!dailyDeleteUndo) {
       return;
     }
+    playSoundEffect('undo');
     [...dailyDeleteUndo.snapshots].reverse().forEach((snapshot) => {
       undoDeleteDailyTask(snapshot);
     });
     setDailyDeleteUndo(null);
   };
 
-  const clearDailyUndo = () => setDailyDeleteUndo(null);
+  const clearDailyUndo = useCallback(() => setDailyDeleteUndo(null), []);
 
   const deleteOneTimeTaskWithUndoToast = (task: OneTimeTask) => {
     const snapshot = deleteOneTimeTaskWithUndo(task.id);
     if (!snapshot) {
       return;
     }
+    playSoundEffect('taskDelete');
     setOneTimeDeleteUndo((previous) => ({
       snapshots: [...(previous?.snapshots ?? []), snapshot],
-      timerKey: Date.now(),
+      expiresAtMs: Date.now() + DELETE_UNDO_DURATION_MS,
     }));
   };
 
@@ -601,13 +590,14 @@ export function TodayScreen({ onOpenAiTab }: TodayScreenProps) {
     if (!oneTimeDeleteUndo) {
       return;
     }
+    playSoundEffect('undo');
     [...oneTimeDeleteUndo.snapshots].reverse().forEach((snapshot) => {
       undoDeleteOneTimeTask(snapshot);
     });
     setOneTimeDeleteUndo(null);
   };
 
-  const clearOneTimeUndo = () => setOneTimeDeleteUndo(null);
+  const clearOneTimeUndo = useCallback(() => setOneTimeDeleteUndo(null), []);
 
   const queueLimitPaywallPrompt = (
     featureKey: 'ai_coach' | 'smart_reminders',
@@ -631,7 +621,7 @@ export function TodayScreen({ onOpenAiTab }: TodayScreenProps) {
   const gateAiCoach = (screen: string): boolean => {
     const now = new Date();
     const gate = canUseFeature('ai_coach', now);
-    if (gate.allowed) {
+    if (!isAiLocked && gate.allowed) {
       return true;
     }
 
@@ -643,11 +633,30 @@ export function TodayScreen({ onOpenAiTab }: TodayScreenProps) {
       screen,
     });
 
+    if (isAiLocked) {
+      queuePaywallPrompt({
+        source: 'limit',
+        surface: 'fullscreen',
+        featureKey: 'ai_coach',
+        screen,
+        requestedAtISO: nowISO,
+      });
+      return false;
+    }
+
     if (!queueLimitPaywallPrompt('ai_coach', screen, nowISO)) {
-      Alert.alert('Pace Pro required', 'AI task assistance is available on Pro.');
+      Alert.alert('Feature locked', aiLockedCopy.body);
     }
 
     return false;
+  };
+
+  const onLockedSurfaceTap = (payload: { surfaceId: string; featureKey: 'ai_coach' | 'smart_reminders'; screen: string }) => {
+    trackEvent('locked_surface_tapped', {
+      surface_id: payload.surfaceId,
+      feature_key: payload.featureKey,
+      screen: payload.screen,
+    });
   };
 
   const recordAiCoachUse = () => {
@@ -662,10 +671,26 @@ export function TodayScreen({ onOpenAiTab }: TodayScreenProps) {
   const promptSmartReminderUpgrade = () => {
     const now = new Date();
     const nowISO = now.toISOString();
+    onLockedSurfaceTap({
+      surfaceId: 'today_task_editor_smart_reminders_locked',
+      featureKey: 'smart_reminders',
+      screen: 'today_task_editor',
+    });
     trackEvent('feature_gate_hit', {
       feature_key: 'smart_reminders',
       screen: 'today_task_editor',
     });
+
+    if (isSmartReminderLocked) {
+      queuePaywallPrompt({
+        source: 'limit',
+        surface: 'fullscreen',
+        featureKey: 'smart_reminders',
+        screen: 'today_task_editor',
+        requestedAtISO: nowISO,
+      });
+      return;
+    }
 
     if (queueLimitPaywallPrompt('smart_reminders', 'today_task_editor', nowISO)) {
       return;
@@ -675,6 +700,21 @@ export function TodayScreen({ onOpenAiTab }: TodayScreenProps) {
       'Basic reminders are active.',
       'Pro unlocks reminder sequences and overdue escalation so tasks do not drift.'
     );
+  };
+
+  const getAiErrorMessage = (error: unknown, fallback: string): string => {
+    if (error instanceof AiRequestError) {
+      if (error.status === 401) {
+        return 'AI requires an active account session. Please sign in again.';
+      }
+      if (error.status === 403) {
+        return aiLockedCopy.title;
+      }
+    }
+    if (error instanceof Error && error.message.trim().length > 0) {
+      return error.message.trim();
+    }
+    return fallback;
   };
 
   const resetHelpComposer = (hintLoading = false) => {
@@ -709,14 +749,6 @@ export function TodayScreen({ onOpenAiTab }: TodayScreenProps) {
     setHelpTargetTask(task);
     resetHelpComposer(true);
 
-    ensureAiTaskChat({
-      taskId: task.taskId,
-      taskTitle: task.taskTitle,
-      taskType: task.taskType,
-      taskDateISO: task.taskDateISO,
-    });
-    setActiveAiTask(task.taskId);
-
     void (async () => {
       try {
         const hint = await fetchEasyStartHint({
@@ -725,15 +757,14 @@ export function TodayScreen({ onOpenAiTab }: TodayScreenProps) {
           taskDateISO: task.taskDateISO,
         });
         setHelpHintText(hint);
-        appendAiTaskChatMessage({
-          taskId: task.taskId,
-          role: 'assistant',
-          content: hint,
-        });
         recordAiCoachUse();
-      } catch {
-        closeHintModal();
-        void gateAiCoach('today_help_hint');
+      } catch (error) {
+        if (error instanceof AiRequestError && error.status === 403) {
+          closeHintModal();
+          void gateAiCoach('today_help_hint');
+          return;
+        }
+        setHelpHintText(getAiErrorMessage(error, 'Could not fetch AI help right now.'));
       } finally {
         setIsHintLoading(false);
       }
@@ -745,6 +776,8 @@ export function TodayScreen({ onOpenAiTab }: TodayScreenProps) {
       return;
     }
 
+    const targetTask = helpTargetTask;
+    const firstStepHint = helpHintText.trim();
     const message = helpFollowupText.trim();
     if (message.length === 0) {
       return;
@@ -753,41 +786,64 @@ export function TodayScreen({ onOpenAiTab }: TodayScreenProps) {
       return;
     }
 
-    const existingMessages = state.aiTaskChats[helpTargetTask.taskId]?.messages ?? [];
-    const history = existingMessages
-      .filter((message) => message.role !== 'system')
-      .map((message) => ({
-        role: message.role,
-        content: message.content,
-      }));
+    const chatTaskId = `task-help-${Date.now()}`;
+    const history = firstStepHint
+      ? [
+          {
+            role: 'assistant' as const,
+            content: firstStepHint,
+          },
+        ]
+      : [];
 
     setIsHelpFollowupSending(true);
+    ensureAiTaskChat({
+      taskId: chatTaskId,
+      taskTitle: buildTaskHelpChatTitle(targetTask.taskTitle),
+      taskType: targetTask.taskType,
+      taskDateISO: targetTask.taskDateISO,
+    });
+    if (firstStepHint.length > 0) {
+      appendAiTaskChatMessage({
+        taskId: chatTaskId,
+        role: 'assistant',
+        content: firstStepHint,
+      });
+    }
     appendAiTaskChatMessage({
-      taskId: helpTargetTask.taskId,
+      taskId: chatTaskId,
       role: 'user',
       content: message,
     });
-    setActiveAiTask(helpTargetTask.taskId);
+    setActiveAiTask(chatTaskId);
     closeHintModal();
     onOpenAiTab();
 
     void (async () => {
       try {
         const reply = await fetchPlaceholderAiReply({
-          taskTitle: helpTargetTask.taskTitle,
-          taskType: helpTargetTask.taskType,
-          taskDateISO: helpTargetTask.taskDateISO,
+          taskTitle: targetTask.taskTitle,
+          taskType: targetTask.taskType,
+          taskDateISO: targetTask.taskDateISO,
           message,
           history,
         });
         appendAiTaskChatMessage({
-          taskId: helpTargetTask.taskId,
+          taskId: chatTaskId,
           role: 'assistant',
           content: reply,
         });
         recordAiCoachUse();
-      } catch {
-        void gateAiCoach('today_help_followup');
+      } catch (error) {
+        if (error instanceof AiRequestError && error.status === 403) {
+          void gateAiCoach('today_help_followup');
+          return;
+        }
+        appendAiTaskChatMessage({
+          taskId: chatTaskId,
+          role: 'assistant',
+          content: getAiErrorMessage(error, 'Could not fetch an AI reply right now.'),
+        });
       } finally {
         setIsHelpFollowupSending(false);
       }
@@ -844,16 +900,25 @@ export function TodayScreen({ onOpenAiTab }: TodayScreenProps) {
       title={task.title}
       subtitle={buildTaskSubtitle(task, includeDate)}
       status={getTaskState(task.dateISO, 'one-time', task.id)}
-      onPress={() =>
-        isHelpSelectMode
-          ? openHintForTask({
-              taskId: task.id,
-              taskType: 'one-time',
-              taskTitle: task.title,
-              taskDateISO: task.dateISO,
-            })
-          : cycleTaskState(task.dateISO, 'one-time', task.id)
-      }
+      onPress={() => {
+        if (isHelpSelectMode) {
+          openHintForTask({
+            taskId: task.id,
+            taskType: 'one-time',
+            taskTitle: task.title,
+            taskDateISO: task.dateISO,
+          });
+          return;
+        }
+        const currentState = getTaskState(task.dateISO, 'one-time', task.id);
+        const next = nextTaskState(currentState);
+        cycleTaskState(task.dateISO, 'one-time', task.id);
+        if (next === 'completed') {
+          playSoundEffect('taskComplete');
+        } else if (next === 'uncompleted') {
+          playSoundEffect('taskUncomplete');
+        }
+      }}
       onDeletePress={isHelpSelectMode ? undefined : () => confirmDeleteOneTimeTask(task)}
       fontFamily={fontFamily}
     />
@@ -865,10 +930,6 @@ export function TodayScreen({ onOpenAiTab }: TodayScreenProps) {
         ref={mainScrollRef}
         contentContainerStyle={styles.content}
         scrollEnabled={!isTutorialInteractionLocked}
-        onScroll={(event) => {
-          scrollOffsetRef.current = event.nativeEvent.contentOffset.y;
-        }}
-        scrollEventThrottle={16}
       >
         <Pressable onPress={exitHelpSelectionMode} disabled={!isHelpSelectMode} style={styles.helpDismissTapArea}>
           <View style={styles.headerRow}>
@@ -952,27 +1013,30 @@ export function TodayScreen({ onOpenAiTab }: TodayScreenProps) {
           </View>
           </View>
 
-          <View
-            style={[
-              styles.summaryCard,
-              isHelpSelectMode && styles.helpDimmed,
-              isHelpSelectMode ? styles.pointerEventsNone : styles.pointerEventsAuto,
-            ]}
-          >
-            <Text style={[styles.summaryMeta, { fontFamily }]}>{`${completedTaskCount} completed tasks`}</Text>
-            <Pressable
-              onPress={openDaySummary}
-              disabled={isDaySummaryLoading}
-              style={[styles.summaryButton, isAiLocked && styles.summaryButtonLocked]}
+          {!isAiLocked && state.settings.showDaySummarySection ? (
+            <View
+              style={[
+                styles.summaryCard,
+                isHelpSelectMode && styles.helpDimmed,
+                isHelpSelectMode ? styles.pointerEventsNone : styles.pointerEventsAuto,
+              ]}
             >
-              <View style={styles.summaryButtonContent}>
-                {isAiLocked ? <LockClosedIcon color={colors.textSecondary} size={13} strokeWidth={2.3} /> : null}
-                <Text style={[styles.summaryButtonText, { fontFamily: fontWeightFamily(fontFamily, 'semiBold') }]}>
-                  {isDaySummaryLoading ? 'Generating sketch...' : 'Summarize this day'}
-                </Text>
-              </View>
-            </Pressable>
-          </View>
+              <Text style={[styles.summaryMeta, { fontFamily }]}>{`${completedTaskCount} completed tasks`}</Text>
+              <Pressable
+                onPress={openDaySummary}
+                disabled={isDaySummaryLoading}
+                style={styles.summaryButton}
+                accessibilityRole="button"
+                accessibilityLabel="Summarize this day"
+              >
+                <View style={styles.summaryButtonContent}>
+                  <Text style={[styles.summaryButtonText, { fontFamily: fontWeightFamily(fontFamily, 'semiBold') }]}>
+                    {isDaySummaryLoading ? 'Generating sketch...' : 'Summarize this day'}
+                  </Text>
+                </View>
+              </Pressable>
+            </View>
+          ) : null}
 
           {state.settings.todayScreenSections.map((section) => {
             const isForcedTutorialSection = section.id === 'daily-reflection' && isDailyHighlightsTutorialStep;
@@ -988,12 +1052,25 @@ export function TodayScreen({ onOpenAiTab }: TodayScreenProps) {
                       <Text style={[styles.sectionTitle, { fontFamily: fontWeightFamily(fontFamily, 'semiBold') }]}>Daily tasks</Text>
                       <TutorialAnchor id="today-need-help">
                         <Pressable
-                          onPress={isAiLocked ? () => void gateAiCoach('today_need_help_button') : enterHelpSelectionMode}
+                          onPress={
+                            isAiLocked
+                              ? () => {
+                                  onLockedSurfaceTap({
+                                    surfaceId: 'today_need_help_locked',
+                                    featureKey: 'ai_coach',
+                                    screen: 'today_need_help_button',
+                                  });
+                                  void gateAiCoach('today_need_help_button');
+                                }
+                              : enterHelpSelectionMode
+                          }
                           style={[
                             styles.helpButton,
                             isHelpSelectMode && styles.helpButtonActive,
                             isAiLocked && styles.helpButtonLocked,
                           ]}
+                          accessibilityRole="button"
+                          accessibilityLabel={isAiLocked ? 'Need help is locked on Free. Upgrade to Pro.' : 'Need help'}
                         >
                           {isAiLocked ? (
                             <LockClosedIcon color={colors.textSecondary} size={14} strokeWidth={2.4} />
@@ -1050,7 +1127,14 @@ export function TodayScreen({ onOpenAiTab }: TodayScreenProps) {
                         return;
                       }
 
+                      const currentState = getTaskState(selectedDateISO, 'daily', task.id);
+                      const next = nextTaskState(currentState);
                       cycleTaskState(selectedDateISO, 'daily', task.id);
+                      if (next === 'completed') {
+                        playSoundEffect('taskComplete');
+                      } else if (next === 'uncompleted') {
+                        playSoundEffect('taskUncomplete');
+                      }
                     };
 
                     return (
@@ -1204,7 +1288,8 @@ export function TodayScreen({ onOpenAiTab }: TodayScreenProps) {
 
       <UndoToast
         visible={dailyDeleteUndo !== null}
-        timerKey={dailyDeleteUndo?.timerKey ?? 0}
+        expiresAtMs={dailyDeleteUndo?.expiresAtMs ?? null}
+        durationMs={DELETE_UNDO_DURATION_MS}
         label={
           dailyDeleteUndo && dailyDeleteUndo.snapshots.length > 1
             ? `${dailyDeleteUndo.snapshots.length} daily tasks deleted`
@@ -1217,7 +1302,8 @@ export function TodayScreen({ onOpenAiTab }: TodayScreenProps) {
 
       <UndoToast
         visible={oneTimeDeleteUndo !== null}
-        timerKey={oneTimeDeleteUndo?.timerKey ?? 0}
+        expiresAtMs={oneTimeDeleteUndo?.expiresAtMs ?? null}
+        durationMs={DELETE_UNDO_DURATION_MS}
         label={
           oneTimeDeleteUndo && oneTimeDeleteUndo.snapshots.length > 1
             ? `${oneTimeDeleteUndo.snapshots.length} tasks deleted`
@@ -1299,6 +1385,7 @@ export function TodayScreen({ onOpenAiTab }: TodayScreenProps) {
                 onChangeText={setHelpFollowupText}
                 editable={!isHintLoading}
                 placeholder="Do you need further help?"
+                maxLength={AI_MESSAGE_MAX_LENGTH}
                 placeholderTextColor={colors.textSecondary}
                 style={[styles.helpInput, { fontFamily }]}
                 returnKeyType="send"
@@ -1430,6 +1517,7 @@ function createStyles(colors: ThemeColors) {
     summaryButtonLocked: {
       borderColor: colors.border,
       backgroundColor: colors.surface,
+      borderStyle: 'dashed',
     },
     summaryButtonContent: {
       flexDirection: 'row',
@@ -1440,6 +1528,54 @@ function createStyles(colors: ThemeColors) {
       color: colors.textPrimary,
       fontSize: 13,
       textAlign: 'center',
+    },
+    summaryLockedHint: {
+      marginTop: 6,
+      color: colors.textSecondary,
+      fontSize: 12,
+      textAlign: 'center',
+    },
+    lockedTopBanner: {
+      marginTop: spacing.sm,
+      width: '100%',
+      borderRadius: radii.card,
+      borderWidth: 1,
+      borderColor: colors.border,
+      backgroundColor: colors.surface,
+      paddingHorizontal: spacing.md,
+      paddingVertical: spacing.sm,
+      gap: 6,
+    },
+    lockedTopBannerPill: {
+      alignSelf: 'flex-start',
+      flexDirection: 'row',
+      alignItems: 'center',
+      gap: 4,
+      borderRadius: 999,
+      borderWidth: 1,
+      borderColor: colors.border,
+      backgroundColor: colors.surfaceSoft,
+      paddingHorizontal: 8,
+      paddingVertical: 2,
+    },
+    lockedTopBannerPillText: {
+      color: colors.textSecondary,
+      fontSize: 11,
+    },
+    lockedTopBannerTitle: {
+      color: colors.textPrimary,
+      fontSize: 17,
+      lineHeight: 23,
+    },
+    lockedTopBannerBody: {
+      color: colors.textSecondary,
+      fontSize: 13,
+      lineHeight: 18,
+    },
+    lockedTopBannerCta: {
+      color: colors.accent,
+      fontSize: 13,
+      marginTop: 1,
     },
     dayTitle: {
       marginTop: 2,
@@ -1551,6 +1687,7 @@ function createStyles(colors: ThemeColors) {
     helpButtonLocked: {
       borderColor: colors.border,
       backgroundColor: colors.surface,
+      borderStyle: 'dashed',
     },
     helpButtonText: {
       color: colors.accent,

@@ -2,6 +2,7 @@ import React, { useEffect, useMemo, useState } from 'react';
 import { ActivityIndicator, Modal, Pressable, StyleSheet, Text, TextInput, View } from 'react-native';
 import { ArrowUpIcon, MicrophoneIcon, XMarkIcon } from 'react-native-heroicons/outline';
 
+import { VOICE_COMMAND_MAX_LENGTH } from '../constants/inputLimits';
 import { trackEvent } from '../services/analytics';
 import { getFreeLimitErrorMessage } from '../services/freeLimits';
 import {
@@ -358,19 +359,22 @@ export function VoiceTaskAssistantFab({ visible, bottomOffset }: VoiceTaskAssist
 
   return (
     <>
-      <TutorialAnchor id="today-voice-fab">
+      <TutorialAnchor
+        id="today-voice-fab"
+        style={[
+          styles.fabAnchor,
+          { bottom: bottomOffset },
+          isVoiceTutorialStep
+            ? {
+                zIndex: 11001,
+                elevation: 11001,
+              }
+            : null,
+        ]}
+      >
         <Pressable
           onPress={openModal}
-          style={[
-            styles.fab,
-            { bottom: bottomOffset },
-            isVoiceTutorialStep
-              ? {
-                  zIndex: 11001,
-                  elevation: 11001,
-                }
-              : null,
-          ]}
+          style={styles.fab}
           hitSlop={12}
         >
           {isListening || isBusy ? (
@@ -420,6 +424,7 @@ export function VoiceTaskAssistantFab({ visible, bottomOffset }: VoiceTaskAssist
                 onChangeText={setManualCommand}
                 editable={!isBusy && !isListening}
                 placeholder='Try: "I need to read a book until 8 pm tomorrow"'
+                maxLength={VOICE_COMMAND_MAX_LENGTH}
                 placeholderTextColor={colors.textSecondary}
                 style={[styles.input, { fontFamily }]}
                 returnKeyType="send"
@@ -459,9 +464,13 @@ export function VoiceTaskAssistantFab({ visible, bottomOffset }: VoiceTaskAssist
 
 function createStyles(colors: ThemeColors) {
   return StyleSheet.create({
-    fab: {
+    fabAnchor: {
       position: 'absolute',
       right: spacing.md,
+      zIndex: 20,
+      elevation: 9,
+    },
+    fab: {
       width: 58,
       height: 58,
       borderRadius: 29,
@@ -476,8 +485,6 @@ function createStyles(colors: ThemeColors) {
         blurRadius: 14,
         opacity: 0.24,
       }),
-      elevation: 9,
-      zIndex: 20,
     },
     backdrop: {
       flex: 1,

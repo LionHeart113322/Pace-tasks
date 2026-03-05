@@ -1,15 +1,15 @@
 import { serve } from 'https://deno.land/std@0.224.0/http/server.ts';
 import { createClient } from 'https://esm.sh/@supabase/supabase-js@2.57.4';
-
-const corsHeaders = {
-  'Access-Control-Allow-Origin': '*',
-  'Access-Control-Allow-Headers': 'authorization, x-client-info, apikey, content-type',
-  'Access-Control-Allow-Methods': 'POST, OPTIONS',
-};
+import { createCorsPolicy } from '../_shared/cors.ts';
 
 function cleanText(value: unknown): string {
   return typeof value === 'string' ? value.trim() : '';
 }
+
+const corsPolicy = createCorsPolicy({
+  allowedOriginsEnv: cleanText(Deno.env.get('CORS_ORIGINS')),
+  allowedMethods: ['POST', 'OPTIONS'],
+});
 
 function getBearerToken(value: string | null): string | null {
   if (!value) {
@@ -23,23 +23,33 @@ function getBearerToken(value: string | null): string | null {
   return normalized.length > 0 ? normalized : null;
 }
 
-function jsonResponse(status: number, payload: Record<string, unknown>): Response {
+function jsonResponse(status: number, payload: Record<string, unknown>, origin: string | null): Response {
   return new Response(JSON.stringify(payload), {
     status,
     headers: {
-      ...corsHeaders,
+      ...corsPolicy.buildHeaders(origin),
       'Content-Type': 'application/json',
     },
   });
 }
 
 serve(async (request: Request) => {
+  const origin = request.headers.get('origin');
+  const respond = (status: number, payload: Record<string, unknown>) =>
+    jsonResponse(status, payload, origin);
+
   if (request.method === 'OPTIONS') {
-    return new Response('ok', { headers: corsHeaders });
+    return corsPolicy.preflightResponse(origin);
+  }
+  if (corsPolicy.isMisconfigured) {
+    return respond(500, { error: 'Invalid CORS configuration.' });
+  }
+  if (!corsPolicy.isOriginAllowed(origin)) {
+    return respond(403, { error: 'Origin not allowed by CORS policy.' });
   }
 
   if (request.method !== 'POST') {
-    return jsonResponse(405, {
+    return respond(405, {
       error: 'Method not allowed.',
     });
   }
@@ -50,7 +60,7 @@ serve(async (request: Request) => {
   const supabaseServiceRoleKey = cleanText(Deno.env.get('SUPABASE_SERVICE_ROLE_KEY'));
   if (!supabaseUrl || !supabaseAnonKey || !supabaseServiceRoleKey) {
     console.error('[account-delete] missing-config', { requestId });
-    return jsonResponse(500, {
+    return respond(500, {
       error: 'Supabase configuration is missing.',
       requestId,
     });
@@ -58,7 +68,7 @@ serve(async (request: Request) => {
 
   const accessToken = getBearerToken(request.headers.get('authorization'));
   if (!accessToken) {
-    return jsonResponse(401, {
+    return respond(401, {
       error: 'Missing bearer token.',
       requestId,
     });
@@ -83,7 +93,7 @@ serve(async (request: Request) => {
       requestId,
       errorClass: userError?.name ?? 'auth_error',
     });
-    return jsonResponse(401, {
+    return respond(401, {
       error: 'Could not verify user session.',
       requestId,
     });
@@ -103,13 +113,13 @@ serve(async (request: Request) => {
       userId,
       errorClass: deleteError.name ?? 'delete_error',
     });
-    return jsonResponse(500, {
+    return respond(500, {
       error: 'Could not delete account.',
       requestId,
     });
   }
 
-  return jsonResponse(200, {
+  return respond(200, {
     ok: true,
     requestId,
   });

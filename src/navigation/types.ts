@@ -9,6 +9,9 @@ export type MainTabParamList = {
 export type RootStackParamList = {
   MainTabs: undefined;
   Settings: undefined;
+  LegalDocument: {
+    type: 'privacy' | 'terms' | 'support';
+  };
   NotificationTaskAction: {
     taskId: string;
     dateISO: string;

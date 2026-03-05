@@ -145,3 +145,62 @@ on public.ai_content_reports
 for select
 to authenticated
 using (auth.uid() = user_id);
+
+create table if not exists public.ai_monthly_usage (
+  user_id uuid not null references auth.users(id) on delete cascade,
+  usage_month date not null,
+  used_tokens integer not null default 0 check (used_tokens >= 0),
+  token_limit integer not null default 3000000 check (token_limit > 0),
+  created_at timestamptz not null default timezone('utc', now()),
+  updated_at timestamptz not null default timezone('utc', now()),
+  primary key (user_id, usage_month)
+);
+
+create index if not exists idx_ai_monthly_usage_month
+on public.ai_monthly_usage (usage_month);
+
+drop trigger if exists trg_ai_monthly_usage_updated_at on public.ai_monthly_usage;
+create trigger trg_ai_monthly_usage_updated_at
+before update on public.ai_monthly_usage
+for each row
+execute function public.set_updated_at();
+
+alter table public.ai_monthly_usage enable row level security;
+
+drop policy if exists "ai_monthly_usage_select_own" on public.ai_monthly_usage;
+create policy "ai_monthly_usage_select_own"
+on public.ai_monthly_usage
+for select
+to authenticated
+using (auth.uid() = user_id);
+
+create or replace function public.increment_ai_monthly_usage(
+  p_user_id uuid,
+  p_usage_month date,
+  p_tokens integer,
+  p_token_limit integer
+)
+returns table(used_tokens integer, token_limit integer)
+language plpgsql
+security definer
+set search_path = public
+as $$
+declare
+  v_tokens integer := greatest(coalesce(p_tokens, 0), 0);
+  v_limit integer := greatest(coalesce(p_token_limit, 1), 1);
+begin
+  insert into public.ai_monthly_usage (user_id, usage_month, used_tokens, token_limit)
+  values (p_user_id, p_usage_month, v_tokens, v_limit)
+  on conflict (user_id, usage_month) do update
+    set used_tokens = public.ai_monthly_usage.used_tokens + v_tokens,
+        token_limit = v_limit,
+        updated_at = timezone('utc', now())
+  returning public.ai_monthly_usage.used_tokens, public.ai_monthly_usage.token_limit
+  into used_tokens, token_limit;
+
+  return next;
+end;
+$$;
+
+grant execute on function public.increment_ai_monthly_usage(uuid, date, integer, integer) to authenticated;
+grant execute on function public.increment_ai_monthly_usage(uuid, date, integer, integer) to service_role;

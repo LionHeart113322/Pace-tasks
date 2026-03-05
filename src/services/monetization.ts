@@ -28,6 +28,15 @@ export type PaywallCopy = {
   body: string;
   primaryCta: string;
   secondaryCta: string;
+  bullets: string[];
+  reassurance?: string;
+  footerActionLabel?: string;
+};
+
+export type LockedFeatureCopy = {
+  title: string;
+  body: string;
+  cta: string;
 };
 
 export function isPaidTier(planTier: PlanTier): boolean {
@@ -116,12 +125,6 @@ export function canUseFeature(planTier: PlanTier, usage: UsageCounters, featureK
   };
 }
 
-export function consumeUsageForFeature(planTier: PlanTier, usage: UsageCounters, featureKey: ProFeatureKey): UsageCounters {
-  void planTier;
-  void featureKey;
-  return usage;
-}
-
 export function canShowFullScreenPaywall(promptState: PaywallPromptState, nowISO: string): boolean {
   if (promptState.fullScreenShownThisSession) {
     return false;
@@ -205,44 +208,90 @@ export function getTotalCompletedTaskCount(state: AppState): number {
   }, 0);
 }
 
-function limitCopyForFeature(featureKey: ProFeatureKey): Pick<PaywallCopy, 'title' | 'body'> {
+function limitCopyForFeature(featureKey: ProFeatureKey): Pick<PaywallCopy, 'title' | 'body' | 'bullets'> {
   if (featureKey === 'ai_coach') {
     return {
-      title: 'AI task assistance is Pro.',
-      body: 'Upgrade to unlock AI task assistance and keep momentum with guided next steps.',
+      title: 'AI Coach is locked on Free.',
+      body: 'Get guided next steps, task follow-ups, and day/week summaries.',
+      bullets: [
+        'Fast next-step coaching on stuck tasks',
+        'Follow-up guidance when momentum slips',
+        'Day and week summaries for progress clarity',
+      ],
     };
   }
   if (featureKey === 'voice_commands') {
     return {
-      title: 'Voice task command',
-      body: 'Use voice to quickly add or remove tasks hands-free.',
+      title: 'Voice command boost is locked.',
+      body: 'Use voice to add, remove, and organize tasks quickly.',
+      bullets: [
+        'Capture tasks hands-free in seconds',
+        'Natural-language add/remove commands',
+        'Faster inbox cleanup without typing',
+      ],
     };
   }
   if (featureKey === 'smart_reminders') {
     return {
-      title: 'Free reminder limits are active.',
-      body: 'Pro unlocks unlimited reminders and full scheduling flexibility.',
+      title: 'Advanced reminders are locked.',
+      body: 'Run reminder sequences and overdue escalation so tasks do not drift.',
+      bullets: [
+        'Multiple reminders before due time',
+        'Higher-frequency reminder sequences',
+        'Overdue escalation for high-priority tasks',
+      ],
     };
   }
   if (featureKey === 'cloud_sync') {
     return {
-      title: 'Cloud backup',
-      body: 'Cloud backup is available so your task system stays protected across devices.',
+      title: 'Cloud backup is locked.',
+      body: 'Keep your task system synced and protected across devices.',
+      bullets: [
+        'Automatic backup protection',
+        'Cross-device continuity',
+        'Faster recovery if you switch phones',
+      ],
     };
   }
   return {
-    title: 'Free shows the last 14 days.',
-    body: 'Pro unlocks full history so you can review real trends, not snapshots.',
+    title: 'Past history is locked.',
+    body: 'Free shows 14 days. Pro unlocks your full timeline.',
+    bullets: [
+      'See long-term streaks and trend changes',
+      'Review older highlights and challenges',
+      'Use full history for better planning',
+    ],
   };
 }
 
-export function getPaywallCopy(source: PaywallSource, featureKey?: ProFeatureKey): PaywallCopy {
+const DEFAULT_PAYWALL_BULLETS = [
+  'AI Coach for next steps and follow-ups',
+  'Advanced reminder sequences and overdue escalation',
+  'Full history beyond the 14-day free window',
+  'Priority support for high-impact tasks',
+];
+
+export function getLockedFeatureCopy(featureKey: ProFeatureKey): LockedFeatureCopy {
+  const featureCopy = limitCopyForFeature(featureKey);
+  return {
+    title: featureCopy.title,
+    body: featureCopy.body,
+    cta: 'Upgrade to Pro',
+  };
+}
+
+export function getPaywallCopy(source: PaywallSource, featureKey?: ProFeatureKey, screen?: string): PaywallCopy {
+  void screen;
+
   const base: PaywallCopy = {
     eyebrow: source === 'limit' ? 'Upgrade to Pace Pro' : 'Pace Pro',
-    title: 'Unlock full task flexibility with Pace Pro.',
-    body: 'Unlock AI task assistance, unlimited reminders, unlimited daily and one-time task capacity, and important task priority.',
+    title: 'Unlock Pace Pro',
+    body: 'AI guidance, advanced reminders, full history, and stronger accountability.',
     primaryCta: 'Start 7-day Pro trial',
-    secondaryCta: 'Keep free mode',
+    secondaryCta: 'Not now',
+    bullets: DEFAULT_PAYWALL_BULLETS,
+    reassurance: '7-day trial. Cancel anytime.',
+    footerActionLabel: 'Restore purchases',
   };
 
   if (source === 'limit' && featureKey) {
@@ -251,6 +300,7 @@ export function getPaywallCopy(source: PaywallSource, featureKey?: ProFeatureKey
       ...base,
       title: copy.title,
       body: copy.body,
+      bullets: copy.bullets,
     };
   }
 

@@ -5,7 +5,7 @@ const PLUGIN_VERSION = '1.0.0';
 
 const INJECTION_BLOCK = `
 configurations.configureEach {
-    // Prevent legacy support libraries from older dependencies (e.g. @react-native-voice/voice)
+    // Prevent legacy support libraries from older dependencies
     // from conflicting with AndroidX artifacts used by Expo/RN.
     exclude group: "com.android.support"
 }

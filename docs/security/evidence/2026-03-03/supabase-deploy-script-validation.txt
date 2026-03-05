@@ -1,0 +1,6 @@
+
+> reminder-ai-proxy@1.0.0 supabase:functions:validate-deploy
+> node ./scripts/validate-supabase-deploy-scripts.mjs
+
+Supabase deploy script validation passed.
+

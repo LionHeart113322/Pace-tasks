@@ -2,12 +2,19 @@ import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { Modal, Pressable, ScrollView, StyleSheet, Switch, Text, TextInput, View } from 'react-native';
 import { LockClosedIcon } from 'react-native-heroicons/outline';
 
+import {
+  HIGHLIGHT_MAX_LENGTH,
+  REFLECTION_NOTE_MAX_LENGTH,
+  TASK_TITLE_MAX_LENGTH,
+  sanitizeTaskTitleInput,
+} from '../constants/inputLimits';
 import { fontWeightFamily, radii, spacing, type ThemeColors, useAppTheme } from '../theme/theme';
 import { TASK_EDITOR_MODAL_TUTORIAL_ANCHOR_IDS } from '../tutorial/postOnboarding/modalSpotlightTargets';
 import { TutorialAnchor } from '../tutorial/postOnboarding/TutorialAnchor';
 import { TutorialModalOverlay } from '../tutorial/postOnboarding/TutorialModalOverlay';
 import type { AnchorRect } from '../tutorial/postOnboarding/types';
 import { usePostOnboardingTutorial } from '../tutorial/postOnboarding/usePostOnboardingTutorial';
+import { trackEvent } from '../services/analytics';
 import { getFreeLimitErrorMessage } from '../services/freeLimits';
 import {
   DEFAULT_TASK_REMINDER_COUNT,
@@ -285,6 +292,18 @@ export function FieldEditorModal({
   const reminderLeadMinutes = reminderPreview.reminderCount * reminderPreview.reminderIntervalMinutes;
   const isImportantLocked = smartRemindersLocked && !taskDraft.important;
 
+  const handlePressSmartRemindersUpgrade = useCallback(
+    (surfaceId: string) => {
+      trackEvent('locked_surface_tapped', {
+        surface_id: surfaceId,
+        feature_key: 'smart_reminders',
+        screen: 'task_editor_modal',
+      });
+      onPressSmartRemindersUpgrade?.();
+    },
+    [onPressSmartRemindersUpgrade]
+  );
+
   const onHourDraftChange = (nextHourText: string) => {
     const normalized = nextHourText.replace(/[^0-9]/g, '').slice(0, 2);
     setHourDraft(normalized);
@@ -319,6 +338,7 @@ export function FieldEditorModal({
                 value={textDraft}
                 onChangeText={setTextDraft}
                 placeholder={placeholder}
+                maxLength={reflectionKind === 'highlight' ? HIGHLIGHT_MAX_LENGTH : REFLECTION_NOTE_MAX_LENGTH}
                 placeholderTextColor={colors.textSecondary}
                 style={[styles.input, { fontFamily }]}
                 multiline
@@ -365,14 +385,16 @@ export function FieldEditorModal({
                 <TextInput
                   value={taskDraft.title}
                   onChangeText={(nextTitle) => {
-                    setTaskDraft((previous) => ({ ...previous, title: nextTitle }));
-                    if (nextTitle.trim().length > 0) {
+                    const normalizedTitle = sanitizeTaskTitleInput(nextTitle);
+                    setTaskDraft((previous) => ({ ...previous, title: normalizedTitle }));
+                    if (normalizedTitle.trim().length > 0) {
                       tutorial.recordStepAction(taskDraft.taskType === 'daily' ? 'daily_name_task' : 'one_time_name_task', {
-                        title: nextTitle.trim(),
+                        title: normalizedTitle.trim(),
                       });
                     }
                   }}
                   placeholder="Task title"
+                  maxLength={TASK_TITLE_MAX_LENGTH}
                   placeholderTextColor={colors.textSecondary}
                   style={[styles.singleLineInput, { fontFamily }]}
                   autoFocus
@@ -381,15 +403,17 @@ export function FieldEditorModal({
 
               <TutorialAnchor id="modal-important-toggle">
                 <Pressable
-                  onPress={isImportantLocked ? onPressSmartRemindersUpgrade : undefined}
+                  onPress={isImportantLocked ? () => handlePressSmartRemindersUpgrade('task_editor_important_toggle_locked') : undefined}
                   style={styles.toggleRow}
+                  accessibilityRole="button"
+                  accessibilityLabel={isImportantLocked ? 'Important priority is locked on Free. Upgrade to Pro.' : 'Important toggle'}
                 >
                   <View style={styles.toggleLabelWithBadge}>
                     <Text style={[styles.toggleLabel, { fontFamily }]}>Important</Text>
                     {isImportantLocked ? (
                       <View style={styles.lockBadge}>
                         <LockClosedIcon color={colors.textSecondary} size={10} strokeWidth={2.5} />
-                        <Text style={[styles.lockBadgeText, { fontFamily }]}>Pro</Text>
+                        <Text style={[styles.lockBadgeText, { fontFamily }]}>Feature locked</Text>
                       </View>
                     ) : null}
                   </View>
@@ -486,20 +510,25 @@ export function FieldEditorModal({
 
                   {taskDraft.remindersEnabled ? (
                     smartRemindersLocked ? (
-                      <Pressable onPress={onPressSmartRemindersUpgrade} style={styles.lockedRemindersCard}>
+                      <Pressable
+                        onPress={() => handlePressSmartRemindersUpgrade('task_editor_reminders_locked_card')}
+                        style={styles.lockedRemindersCard}
+                        accessibilityRole="button"
+                        accessibilityLabel="Advanced reminders are locked. Upgrade to Pro."
+                      >
                         <Text
                           style={[
                             styles.lockedRemindersTitle,
                             { fontFamily: fontWeightFamily(fontFamily, 'semiBold') },
                           ]}
                         >
-                          Basic reminders are active.
+                          Advanced reminders are locked.
                         </Text>
                         <Text style={[styles.lockedRemindersBody, { fontFamily }]}>
-                          Pro unlocks reminder sequences and overdue escalation so tasks do not drift.
+                          Run reminder sequences and overdue escalation so tasks do not drift.
                         </Text>
                         <Text style={[styles.lockedRemindersCta, { fontFamily: fontWeightFamily(fontFamily, 'semiBold') }]}>
-                          Start 7-day Pro trial
+                          Upgrade to Pro
                         </Text>
                       </Pressable>
                     ) : (
@@ -870,7 +899,7 @@ function createStyles(colors: ThemeColors) {
       borderWidth: 1,
       borderColor: colors.border,
       backgroundColor: colors.surfaceSoft,
-      paddingHorizontal: 7,
+      paddingHorizontal: 8,
       paddingVertical: 2,
     },
     lockBadgeText: {
@@ -931,7 +960,7 @@ function createStyles(colors: ThemeColors) {
       borderWidth: 1,
       borderColor: colors.border,
       borderRadius: radii.input,
-      backgroundColor: colors.surfaceSoft,
+      backgroundColor: colors.surface,
       paddingHorizontal: spacing.sm,
       paddingVertical: spacing.sm,
       gap: 4,

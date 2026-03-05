@@ -46,6 +46,7 @@ export type PaywallPromptState = {
 
 export type MonetizationState = {
   planTier: PlanTier;
+  developerPlanTierOverride?: PlanTier;
   usageCounters: UsageCounters;
   paywallPromptState: PaywallPromptState;
 };
@@ -300,6 +301,9 @@ export type Settings = {
   customNotificationSoundName?: string;
   todayScreenSections: ScreenSectionPreference<TodayScreenSectionId>[];
   historyScreenSections: ScreenSectionPreference<HistoryScreenSectionId>[];
+  showDaySummarySection: boolean;
+  showWeekSummarySection: boolean;
+  soundEffectsEnabled: boolean;
 };
 
 export type AppState = {
@@ -357,6 +361,9 @@ export const DEFAULT_SETTINGS: Settings = {
   customNotificationSoundName: undefined,
   todayScreenSections: DEFAULT_TODAY_SCREEN_SECTIONS.map((section) => ({ ...section })),
   historyScreenSections: DEFAULT_HISTORY_SCREEN_SECTIONS.map((section) => ({ ...section })),
+  showDaySummarySection: true,
+  showWeekSummarySection: true,
+  soundEffectsEnabled: true,
 };
 
 function currentLocalDateISO(now: Date = new Date()): string {
@@ -384,6 +391,7 @@ export const DEFAULT_PAYWALL_PROMPT_STATE: PaywallPromptState = {
 
 export const DEFAULT_MONETIZATION_STATE: MonetizationState = {
   planTier: 'free',
+  developerPlanTierOverride: undefined,
   usageCounters: DEFAULT_USAGE_COUNTERS,
   paywallPromptState: DEFAULT_PAYWALL_PROMPT_STATE,
 };

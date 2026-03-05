@@ -1,0 +1,6 @@
+
+> checkin-mvp@1.0.0 security:validate:eas-prod-env
+> node ./scripts/security/validate-eas-production-env.mjs
+
+EAS production environment validation passed.
+

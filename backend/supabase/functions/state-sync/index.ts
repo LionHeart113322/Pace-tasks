@@ -1,11 +1,6 @@
 import { serve } from 'https://deno.land/std@0.224.0/http/server.ts';
 import { createClient } from 'https://esm.sh/@supabase/supabase-js@2.57.4';
-
-const corsHeaders = {
-  'Access-Control-Allow-Origin': '*',
-  'Access-Control-Allow-Headers': 'authorization, x-client-info, apikey, content-type',
-  'Access-Control-Allow-Methods': 'POST, OPTIONS',
-};
+import { createCorsPolicy } from '../_shared/cors.ts';
 
 const supabaseUrl = cleanText(Deno.env.get('SUPABASE_URL'));
 const supabaseAnonKey = cleanText(Deno.env.get('SUPABASE_ANON_KEY'));
@@ -50,6 +45,11 @@ function cleanText(value: unknown): string {
   return typeof value === 'string' ? value.trim() : '';
 }
 
+const corsPolicy = createCorsPolicy({
+  allowedOriginsEnv: cleanText(Deno.env.get('CORS_ORIGINS')),
+  allowedMethods: ['POST', 'OPTIONS'],
+});
+
 function toPositiveInt(value: unknown, fallback: number): number {
   const parsed = Number(value);
   if (!Number.isFinite(parsed) || parsed <= 0) {
@@ -84,11 +84,11 @@ function parseIsoTimestamp(value: unknown): string | undefined {
   return parsed.toISOString();
 }
 
-function jsonResponse(status: number, payload: Record<string, unknown>): Response {
+function jsonResponse(status: number, payload: Record<string, unknown>, origin: string | null): Response {
   return new Response(JSON.stringify(payload), {
     status,
     headers: {
-      ...corsHeaders,
+      ...corsPolicy.buildHeaders(origin),
       'Content-Type': 'application/json',
     },
   });
@@ -541,25 +541,35 @@ function validateFreeLimits(previousState: Record<string, unknown>, nextState: R
 }
 
 serve(async (request) => {
+  const origin = request.headers.get('origin');
+  const respond = (status: number, payload: Record<string, unknown>) =>
+    jsonResponse(status, payload, origin);
+
   if (request.method === 'OPTIONS') {
-    return new Response('ok', { headers: corsHeaders });
+    return corsPolicy.preflightResponse(origin);
+  }
+  if (corsPolicy.isMisconfigured) {
+    return respond(500, { error: 'Invalid CORS configuration.' });
+  }
+  if (!corsPolicy.isOriginAllowed(origin)) {
+    return respond(403, { error: 'Origin not allowed by CORS policy.' });
   }
   if (request.method !== 'POST') {
-    return jsonResponse(405, { error: 'Method not allowed.' });
+    return respond(405, { error: 'Method not allowed.' });
   }
 
   if (!supabaseUrl || !supabaseAnonKey || !supabaseServiceRoleKey) {
-    return jsonResponse(500, { error: 'Supabase function secrets are missing.' });
+    return respond(500, { error: 'Supabase function secrets are missing.' });
   }
 
   const token = getBearerToken(request.headers.get('authorization'));
   if (!token) {
-    return jsonResponse(401, { error: 'Missing bearer token.' });
+    return respond(401, { error: 'Missing bearer token.' });
   }
 
   const authenticatedUserId = await resolveAuthenticatedUserId(token);
   if (!authenticatedUserId) {
-    return jsonResponse(401, { error: 'Invalid or expired token.' });
+    return respond(401, { error: 'Invalid or expired token.' });
   }
 
   let body: Record<string, unknown>;
@@ -567,13 +577,13 @@ serve(async (request) => {
     const parsed = await request.json();
     body = isJsonObject(parsed) ? parsed : {};
   } catch {
-    return jsonResponse(400, { error: 'Request body must be valid JSON.' });
+    return respond(400, { error: 'Request body must be valid JSON.' });
   }
 
   const action = cleanText(body.action);
   const serviceClient = createSupabaseServiceClient();
   if (!serviceClient) {
-    return jsonResponse(500, { error: 'Supabase service role client is unavailable.' });
+    return respond(500, { error: 'Supabase service role client is unavailable.' });
   }
 
   if (action === 'load_state') {
@@ -584,7 +594,7 @@ serve(async (request) => {
       .maybeSingle<UserStateRow>();
 
     if (error) {
-      return jsonResponse(500, { error: 'Cloud state fetch failed.' });
+      return respond(500, { error: 'Cloud state fetch failed.' });
     }
 
     const schemaVersion =
@@ -592,7 +602,7 @@ serve(async (request) => {
         ? Math.floor(data.schema_version)
         : cloudStateSchemaVersion;
 
-    return jsonResponse(200, {
+    return respond(200, {
       state: data?.state_json ?? null,
       schemaVersion,
       updatedAtISO: typeof data?.updated_at === 'string' ? data.updated_at : undefined,
@@ -600,7 +610,7 @@ serve(async (request) => {
   }
 
   if (action !== 'save_state') {
-    return jsonResponse(400, { error: 'action must be "load_state" or "save_state".' });
+    return respond(400, { error: 'action must be "load_state" or "save_state".' });
   }
 
   let nextState: Record<string, unknown>;
@@ -608,7 +618,7 @@ serve(async (request) => {
     nextState = assertStatePayload(body.state);
   } catch (error) {
     const message = error instanceof Error ? error.message : 'State payload is invalid.';
-    return jsonResponse(400, { error: message });
+    return respond(400, { error: message });
   }
 
   const { data: currentStateRow, error: currentStateError } = await serviceClient
@@ -617,7 +627,7 @@ serve(async (request) => {
     .eq('user_id', authenticatedUserId)
     .maybeSingle<{ state_json?: unknown }>();
   if (currentStateError) {
-    return jsonResponse(500, { error: 'Could not read existing cloud state.' });
+    return respond(500, { error: 'Could not read existing cloud state.' });
   }
   const previousState = asObject(currentStateRow?.state_json);
 
@@ -640,7 +650,7 @@ serve(async (request) => {
       }
 
       if (!isEntitled) {
-        return jsonResponse(403, {
+        return respond(403, {
           error: freeLimitError,
           errorCode: freeLimitError,
         });
@@ -656,10 +666,10 @@ serve(async (request) => {
     updated_at: updatedAtISO,
   });
   if (upsertError) {
-    return jsonResponse(500, { error: 'Cloud state save failed.' });
+    return respond(500, { error: 'Cloud state save failed.' });
   }
 
-  return jsonResponse(200, {
+  return respond(200, {
     ok: true,
     updatedAtISO,
   });

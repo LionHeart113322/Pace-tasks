@@ -175,9 +175,15 @@ export function TutorialProvider({ children, onboardingCompletedAtISO, activeSur
   );
   const [isHydrated, setIsHydrated] = useState(false);
   const [anchorRects, setAnchorRects] = useState<Partial<Record<TutorialAnchorId, AnchorRect>>>({});
+  const [frozenStepAnchor, setFrozenStepAnchor] = useState<{
+    stepId: TutorialStepId;
+    anchorId: TutorialAnchorId;
+    rect: AnchorRect;
+  } | null>(null);
   const [isCoachReady, setIsCoachReady] = useState(false);
   const [navigationIntent, setNavigationIntent] = useState<TutorialNavigationIntent | null>(null);
   const anchorNodesRef = useRef<Map<TutorialAnchorId, View>>(new Map());
+  const lastReadySurfaceRef = useRef<TutorialActiveSurface | null>(null);
 
   const isEligible = Boolean(
     onboardingCompletedAtISO && onboardingCompletedAtISO >= POST_ONBOARDING_TUTORIAL_RELEASE_ISO
@@ -247,17 +253,27 @@ export function TutorialProvider({ children, onboardingCompletedAtISO, activeSur
   useEffect(() => {
     if (!overlayAllowed) {
       setIsCoachReady(false);
+      setFrozenStepAnchor((previous) => (previous ? null : previous));
+      lastReadySurfaceRef.current = null;
+      return;
+    }
+
+    // If the overlay was already showing on this same surface, skip the delay
+    // so step transitions are instant (no flash/disappear between steps).
+    if (lastReadySurfaceRef.current === activeSurface) {
+      setIsCoachReady(true);
       return;
     }
 
     const timeout = setTimeout(() => {
       setIsCoachReady(true);
+      lastReadySurfaceRef.current = activeSurface ?? null;
     }, 420);
 
     return () => {
       clearTimeout(timeout);
     };
-  }, [overlayAllowed, tutorialState.currentStepId]);
+  }, [overlayAllowed, tutorialState.currentStepId, activeSurface]);
 
   useEffect(() => {
     if (!isHydrated || !isEligible || tutorialState.status !== 'in-progress') {
@@ -295,7 +311,7 @@ export function TutorialProvider({ children, onboardingCompletedAtISO, activeSur
         return;
       }
 
-      const nextRect: AnchorRect = { x, y, width, height };
+      const nextRect = { x, y, width, height };
       setAnchorRects((previous) => {
         if (isRectEqual(previous[anchorId], nextRect)) {
           return previous;
@@ -358,14 +374,14 @@ export function TutorialProvider({ children, onboardingCompletedAtISO, activeSur
     };
 
     runMeasurement();
-    const interval = setInterval(runMeasurement, 320);
+    const interval = setInterval(runMeasurement, 140);
 
     return () => {
       clearInterval(interval);
     };
   }, [currentStep.anchorId, currentStep.fallbackAnchorId, measureAnchor, overlayAllowed]);
 
-  const activeAnchorId = useMemo<TutorialAnchorId | null>(() => {
+  const resolvedActiveAnchorId = useMemo<TutorialAnchorId | null>(() => {
     if (!overlayAllowed || !isCoachReady) {
       return null;
     }
@@ -378,7 +394,39 @@ export function TutorialProvider({ children, onboardingCompletedAtISO, activeSur
     return null;
   }, [anchorRects, currentStep.anchorId, currentStep.fallbackAnchorId, isCoachReady, overlayAllowed]);
 
-  const activeAnchorRect = activeAnchorId ? anchorRects[activeAnchorId] ?? null : null;
+  const resolvedActiveAnchorRect = resolvedActiveAnchorId ? anchorRects[resolvedActiveAnchorId] ?? null : null;
+
+  useEffect(() => {
+    if (!overlayAllowed || !isCoachReady) {
+      setFrozenStepAnchor((previous) => (previous ? null : previous));
+      return;
+    }
+    if (!resolvedActiveAnchorId || !resolvedActiveAnchorRect) {
+      return;
+    }
+
+    setFrozenStepAnchor((previous) => {
+      if (previous && previous.stepId === currentStep.id) {
+        const shouldPromoteToPrimaryAnchor =
+          previous.anchorId !== currentStep.anchorId && resolvedActiveAnchorId === currentStep.anchorId;
+        const shouldRefreshSameAnchorRect =
+          previous.anchorId === resolvedActiveAnchorId && !isRectEqual(previous.rect, resolvedActiveAnchorRect);
+        if (!shouldPromoteToPrimaryAnchor && !shouldRefreshSameAnchorRect) {
+          return previous;
+        }
+      }
+      return {
+        stepId: currentStep.id,
+        anchorId: resolvedActiveAnchorId,
+        rect: resolvedActiveAnchorRect,
+      };
+    });
+  }, [currentStep.anchorId, currentStep.id, isCoachReady, overlayAllowed, resolvedActiveAnchorId, resolvedActiveAnchorRect]);
+
+  const frozenStepAnchorForCurrentStep =
+    frozenStepAnchor && frozenStepAnchor.stepId === currentStep.id ? frozenStepAnchor : null;
+  const activeAnchorId = frozenStepAnchorForCurrentStep?.anchorId ?? resolvedActiveAnchorId;
+  const activeAnchorRect = frozenStepAnchorForCurrentStep?.rect ?? resolvedActiveAnchorRect;
   const visibleStep = overlayAllowed && isCoachReady ? currentStep : null;
   const isInteractionLocked = visibleStep !== null;
   const canSkip = tutorialState.status === 'in-progress';
