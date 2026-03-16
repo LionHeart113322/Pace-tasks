@@ -1,5 +1,5 @@
-import React, { useEffect, useMemo, useRef, useState } from 'react';
-import { Alert, Pressable, ScrollView, StyleSheet, Switch, Text, TextInput, View } from 'react-native';
+import React, { useEffect, useMemo, useState } from 'react';
+import { Alert, Linking, Pressable, ScrollView, StyleSheet, Switch, Text, TextInput, View } from 'react-native';
 import { useNavigation } from '@react-navigation/native';
 import type { NativeStackNavigationProp } from '@react-navigation/native-stack';
 import type { Session } from '@supabase/supabase-js';
@@ -12,9 +12,10 @@ import { FieldEditorModal, type TaskEditorDraft } from '../components/FieldEdito
 import { AUTH_PASSWORD_MAX_LENGTH } from '../constants/inputLimits';
 import type { RootStackParamList } from '../navigation/types';
 import { trackEvent } from '../services/analytics';
+import { getAiReportSupportEmail } from '../services/aiReport';
 import { getFreeLimitErrorMessage } from '../services/freeLimits';
 import { getPaywallCopy } from '../services/monetization';
-import { requestNotificationPermissions, scheduleOneTimeTaskTestNotification } from '../services/notifications';
+import { requestNotificationPermissions } from '../services/notifications';
 import { PLAN_TIER_PREVIEW_OVERRIDE } from '../services/planTierPreview';
 import {
   deleteMyAccount,
@@ -27,8 +28,6 @@ import {
 } from '../services/supabase';
 import { useAppStore } from '../store/AppStore';
 import { fontWeightFamily, radii, spacing, type ThemeColors, useAppTheme } from '../theme/theme';
-import { TutorialAnchor } from '../tutorial/postOnboarding/TutorialAnchor';
-import { usePostOnboardingTutorial } from '../tutorial/postOnboarding/usePostOnboardingTutorial';
 import {
   DEFAULT_DAILY_CHECKIN_REMINDER_COUNT,
   DEFAULT_DAILY_CHECKIN_REMINDER_INTERVAL_MINUTES,
@@ -54,8 +53,6 @@ type SettingsModalState =
   | null;
 
 type SettingsScreenProps = {
-  onRestartOnboardingForTesting?: () => Promise<void>;
-  onRestartTutorialForTesting?: () => Promise<void>;
 };
 
 type TimeDraft = {
@@ -152,11 +149,10 @@ function moveSection<T>(sections: T[], fromIndex: number, direction: -1 | 1): T[
   return next;
 }
 
-export function SettingsScreen({ onRestartOnboardingForTesting, onRestartTutorialForTesting }: SettingsScreenProps) {
+export function SettingsScreen({}: SettingsScreenProps) {
   const { colors, themeMode, themePreference, setThemePreference } = useAppTheme();
   const styles = React.useMemo(() => createStyles(colors), [colors]);
   const navigation = useNavigation<NativeStackNavigationProp<RootStackParamList>>();
-  const tutorial = usePostOnboardingTutorial();
   const { mode: billingMode, snapshot: entitlementSnapshot } = useBilling();
   const {
     state,
@@ -175,18 +171,14 @@ export function SettingsScreen({ onRestartOnboardingForTesting, onRestartTutoria
     setHistoryScreenSections,
     setShowDaySummarySection,
     setShowWeekSummarySection,
-    setDeveloperPlanTierOverride,
   } = useAppStore();
 
   const fontFamily = state.settings.typographyFontFamily;
   const followsSystemTheme = themePreference === 'system';
   const supabaseConfigured = isSupabaseConfigured();
   const todayISO = toDateISO(new Date());
-  const developerPlanTierOverride = state.monetization.developerPlanTierOverride;
   const isFreeTier = state.monetization.planTier === 'free';
-  const subscriptionStatusText = developerPlanTierOverride
-    ? `Developer override active: ${developerPlanTierOverride.toUpperCase()} tier.`
-    : PLAN_TIER_PREVIEW_OVERRIDE
+  const subscriptionStatusText = PLAN_TIER_PREVIEW_OVERRIDE
     ? `Preview override active: ${PLAN_TIER_PREVIEW_OVERRIDE.toUpperCase()} tier.`
     : billingMode === 'OFF'
       ? 'Billing is disabled in this build.'
@@ -194,13 +186,7 @@ export function SettingsScreen({ onRestartOnboardingForTesting, onRestartTutoria
         ? 'Pro access is active.'
         : 'No active subscription detected.';
   const isSmartRemindersLocked = isFreeTier;
-  const forceReminderEditorForTutorial =
-    tutorial.tutorialState.status === 'in-progress' &&
-    (tutorial.tutorialState.currentStepId === 'daily_reminders_settings_intro' ||
-      tutorial.tutorialState.currentStepId === 'daily_reminders_count' ||
-      tutorial.tutorialState.currentStepId === 'daily_reminders_interval' ||
-      tutorial.tutorialState.currentStepId === 'daily_reminders_save');
-  const showSmartReminderLockCard = isSmartRemindersLocked && !forceReminderEditorForTutorial;
+  const showSmartReminderLockCard = isSmartRemindersLocked;
 
   const [modalState, setModalState] = useState<SettingsModalState>(null);
   const [timeDrafts, setTimeDrafts] = useState<TimeDraft[]>([]);
@@ -219,12 +205,11 @@ export function SettingsScreen({ onRestartOnboardingForTesting, onRestartTutoria
   const [confirmPassword, setConfirmPassword] = useState('');
   const [passwordBusy, setPasswordBusy] = useState(false);
   const [notificationPermissionBusy, setNotificationPermissionBusy] = useState(false);
-  const [onboardingResetBusy, setOnboardingResetBusy] = useState(false);
-  const [tutorialResetBusy, setTutorialResetBusy] = useState(false);
   const [isCustomizationExpanded, setIsCustomizationExpanded] = useState(false);
-  const [dailyCheckinSectionY, setDailyCheckinSectionY] = useState<number | null>(null);
+  const supportEmail = getAiReportSupportEmail();
+  const [supportMessage, setSupportMessage] = useState('');
+  const [supportBusy, setSupportBusy] = useState(false);
   const canChangePassword = !authSession || canSupabaseSessionChangePassword(authSession);
-  const mainScrollRef = useRef<ScrollView>(null);
 
   useEffect(() => {
     setTimeDrafts(
@@ -287,37 +272,6 @@ export function SettingsScreen({ onRestartOnboardingForTesting, onRestartTutoria
     setNextPassword('');
     setConfirmPassword('');
   }, [canChangePassword]);
-
-  useEffect(() => {
-    if (tutorial.tutorialState.status !== 'in-progress') {
-      return;
-    }
-
-    const stepId = tutorial.tutorialState.currentStepId;
-    const isReminderTutorialStep =
-      stepId === 'daily_reminders_settings_intro' ||
-      stepId === 'daily_reminders_count' ||
-      stepId === 'daily_reminders_interval' ||
-      stepId === 'daily_reminders_save';
-
-    if (stepId === 'finish') {
-      requestAnimationFrame(() => {
-        mainScrollRef.current?.scrollTo({ y: 0, animated: true });
-      });
-      return;
-    }
-
-    if (!isReminderTutorialStep || dailyCheckinSectionY === null) {
-      return;
-    }
-
-    requestAnimationFrame(() => {
-      mainScrollRef.current?.scrollTo({
-        y: Math.max(0, dailyCheckinSectionY - spacing.md),
-        animated: true,
-      });
-    });
-  }, [dailyCheckinSectionY, tutorial.tutorialState.currentStepId, tutorial.tutorialState.status]);
 
   const taskDraft = useMemo<TaskEditorDraft | undefined>(() => {
     if (!modalState) {
@@ -580,8 +534,45 @@ export function SettingsScreen({ onRestartOnboardingForTesting, onRestartTutoria
     );
   };
 
-  const openLegalDocument = (type: 'privacy' | 'terms' | 'support') => {
+  const openLegalDocument = (type: 'privacy' | 'terms') => {
     navigation.navigate('LegalDocument', { type });
+  };
+
+  const sendSupportEmail = async () => {
+    if (!supportEmail) {
+      Alert.alert('Support email unavailable', 'Support email is not configured for this build.');
+      return;
+    }
+
+    const trimmedMessage = supportMessage.trim();
+    if (!trimmedMessage) {
+      Alert.alert('Support message required', 'Please describe what you need help with before sending.');
+      return;
+    }
+
+    setSupportBusy(true);
+    try {
+      const subject = `Pace support request${signedInEmail ? ` (${signedInEmail})` : ''}`;
+      const body = [
+        'Hi support team,',
+        '',
+        `User: ${signedInEmail ?? 'Not signed in'}`,
+        '',
+        trimmedMessage,
+      ].join('\n');
+      const mailtoUrl = `mailto:${encodeURIComponent(supportEmail)}?subject=${encodeURIComponent(subject)}&body=${encodeURIComponent(body)}`;
+      const canOpen = await Linking.canOpenURL(mailtoUrl);
+      if (!canOpen) {
+        Alert.alert('Could not open email', 'No email app is configured on this device.');
+        return;
+      }
+      await Linking.openURL(mailtoUrl);
+      setSupportMessage('');
+    } catch (error) {
+      Alert.alert('Could not open support email', getErrorMessage(error));
+    } finally {
+      setSupportBusy(false);
+    }
   };
 
   const handlePasswordUpdate = async () => {
@@ -618,62 +609,6 @@ export function SettingsScreen({ onRestartOnboardingForTesting, onRestartTutoria
     }
   };
 
-  const handleSetDeveloperProMode = () => {
-    setDeveloperPlanTierOverride('pro');
-    trackEvent('developer_plan_tier_override_changed', {
-      source: 'settings_testing',
-      override_tier: 'pro',
-    });
-  };
-
-  const handleSetDeveloperFreeMode = () => {
-    setDeveloperPlanTierOverride('free');
-    trackEvent('developer_plan_tier_override_changed', {
-      source: 'settings_testing',
-      override_tier: 'free',
-    });
-  };
-
-  const handleUseBillingPlanTier = () => {
-    setDeveloperPlanTierOverride(undefined);
-    trackEvent('developer_plan_tier_override_changed', {
-      source: 'settings_testing',
-      override_tier: 'none',
-    });
-  };
-
-  const handleRestartOnboardingForTesting = async () => {
-    if (!onRestartOnboardingForTesting) {
-      Alert.alert('Unavailable', 'Onboarding reset is not available in this build.');
-      return;
-    }
-
-    setOnboardingResetBusy(true);
-    try {
-      await onRestartOnboardingForTesting();
-    } catch (error) {
-      Alert.alert('Could not start onboarding', getErrorMessage(error));
-    } finally {
-      setOnboardingResetBusy(false);
-    }
-  };
-
-  const handleRestartTutorialForTesting = async () => {
-    if (!onRestartTutorialForTesting) {
-      Alert.alert('Unavailable', 'Tutorial reset is not available in this build.');
-      return;
-    }
-
-    setTutorialResetBusy(true);
-    try {
-      await onRestartTutorialForTesting();
-    } catch (error) {
-      Alert.alert('Could not start tutorial', getErrorMessage(error));
-    } finally {
-      setTutorialResetBusy(false);
-    }
-  };
-
   const handleEnableNotifications = async () => {
     if (notificationPermissionBusy) {
       return;
@@ -691,78 +626,6 @@ export function SettingsScreen({ onRestartOnboardingForTesting, onRestartTutoria
     } finally {
       setNotificationPermissionBusy(false);
     }
-  };
-
-  const handleSendTaskNotificationTest = async () => {
-    if (notificationPermissionBusy) {
-      return;
-    }
-
-    const firstOneTimeTask = state.oneTimeTasks.slice().sort(compareOneTimeTasksBySchedule)[0];
-    if (!firstOneTimeTask) {
-      Alert.alert('No one-time tasks', 'Add a one-time task first, then run this test.');
-      return;
-    }
-
-    setNotificationPermissionBusy(true);
-    try {
-      const granted = await requestNotificationPermissions();
-      setNotificationsEnabled(granted);
-      if (!granted) {
-        Alert.alert('Notifications not enabled', 'Allow notifications in your device settings, then try again.');
-        return;
-      }
-
-      const scheduledId = await scheduleOneTimeTaskTestNotification({
-        taskId: firstOneTimeTask.id,
-        taskTitle: firstOneTimeTask.title,
-        dateISO: firstOneTimeTask.dateISO,
-      });
-      if (!scheduledId) {
-        Alert.alert('Test notification not sent', 'Could not schedule the test notification. Try again.');
-        return;
-      }
-
-      Alert.alert(
-        'Test notification sent',
-        `A notification was queued for "${firstOneTimeTask.title}". Tap it to open quick complete.`
-      );
-    } catch (error) {
-      Alert.alert('Could not send test notification', getErrorMessage(error));
-    } finally {
-      setNotificationPermissionBusy(false);
-    }
-  };
-
-  const handlePreviewTaskNotificationAction = () => {
-    const firstOneTimeTask = state.oneTimeTasks.slice().sort(compareOneTimeTasksBySchedule)[0];
-    if (firstOneTimeTask) {
-      navigation.navigate('NotificationTaskAction', {
-        taskId: firstOneTimeTask.id,
-        dateISO: firstOneTimeTask.dateISO,
-        taskType: 'one-time',
-        taskTitle: firstOneTimeTask.title,
-      });
-      return;
-    }
-
-    const firstDailyTask = state.dailyTasks[0];
-    if (firstDailyTask) {
-      navigation.navigate('NotificationTaskAction', {
-        taskId: firstDailyTask.id,
-        dateISO: todayISO,
-        taskType: 'daily',
-        taskTitle: firstDailyTask.title,
-      });
-      return;
-    }
-
-    navigation.navigate('NotificationTaskAction', {
-      taskId: 'notification-preview-task',
-      dateISO: todayISO,
-      taskType: 'one-time',
-      taskTitle: 'Preview task',
-    });
   };
 
   const handleCloudSyncToggle = () => {
@@ -858,20 +721,17 @@ export function SettingsScreen({ onRestartOnboardingForTesting, onRestartTutoria
   return (
     <SafeAreaView edges={['top', 'left', 'right']} style={styles.safeArea}>
       <ScrollView
-        ref={mainScrollRef}
         contentContainerStyle={styles.content}
       >
         <View style={styles.headerRow}>
-          <TutorialAnchor id="settings-back-button">
-            <Pressable
-              accessibilityRole="button"
-              accessibilityLabel="Go back"
-              onPress={() => navigation.goBack()}
-              style={styles.backButton}
-            >
-              <ChevronLeftIcon color={colors.textPrimary} size={22} strokeWidth={2.4} />
-            </Pressable>
-          </TutorialAnchor>
+          <Pressable
+            accessibilityRole="button"
+            accessibilityLabel="Go back"
+            onPress={() => navigation.goBack()}
+            style={styles.backButton}
+          >
+            <ChevronLeftIcon color={colors.textPrimary} size={22} strokeWidth={2.4} />
+          </Pressable>
           <Text style={[styles.header, { fontFamily: fontWeightFamily(fontFamily, 'bold') }]}>Settings</Text>
           <View style={styles.headerSpacer} />
         </View>
@@ -1154,35 +1014,6 @@ export function SettingsScreen({ onRestartOnboardingForTesting, onRestartTutoria
 
             <View style={styles.apiDivider} />
 
-            <Text style={[styles.toggleLabel, { fontFamily }]}>Legal and support</Text>
-            <Text style={[styles.toggleDescription, { fontFamily }]}>
-              Review policy pages and support contacts used for store compliance.
-            </Text>
-            <Pressable
-              onPress={() => {
-                openLegalDocument('privacy');
-              }}
-              style={styles.secondaryAction}
-            >
-              <Text style={[styles.secondaryActionText, { fontFamily }]}>Open privacy policy</Text>
-            </Pressable>
-            <Pressable
-              onPress={() => {
-                openLegalDocument('terms');
-              }}
-              style={styles.secondaryAction}
-            >
-              <Text style={[styles.secondaryActionText, { fontFamily }]}>Open terms</Text>
-            </Pressable>
-            <Pressable
-              onPress={() => {
-                openLegalDocument('support');
-              }}
-              style={styles.secondaryAction}
-            >
-              <Text style={[styles.secondaryActionText, { fontFamily }]}>Open support options</Text>
-            </Pressable>
-
             {canChangePassword ? (
               <>
                 <Pressable
@@ -1243,68 +1074,6 @@ export function SettingsScreen({ onRestartOnboardingForTesting, onRestartTutoria
 
         <View style={styles.sectionTitleBlock}>
           <Text style={[styles.sectionTitle, styles.sectionTitleOutside, { fontFamily: fontWeightFamily(fontFamily, 'semiBold') }]}>
-            Testing
-          </Text>
-          <View style={[styles.sectionCard, styles.sectionCardBoxed]}>
-            <Text style={[styles.toggleLabel, { fontFamily }]}>Developer tier override</Text>
-            <Text style={[styles.toggleDescription, { fontFamily }]}>
-              {`Current effective tier: ${state.monetization.planTier.toUpperCase()}.`}
-            </Text>
-            <Text style={[styles.toggleDescription, { fontFamily }]}>
-              {developerPlanTierOverride
-                ? `Developer override is forcing ${developerPlanTierOverride.toUpperCase()}.`
-                : 'No developer override. Tier follows billing status.'}
-            </Text>
-            {PLAN_TIER_PREVIEW_OVERRIDE ? (
-              <Text style={[styles.toggleDescription, { fontFamily }]}>
-                {`EXPO_PUBLIC_PLAN_TIER_PREVIEW=${PLAN_TIER_PREVIEW_OVERRIDE} is set. Developer override takes priority.`}
-              </Text>
-            ) : null}
-
-            <View style={styles.inlineActions}>
-              <Pressable onPress={handleSetDeveloperProMode} style={styles.primaryAction}>
-                <Text style={[styles.primaryActionText, { fontFamily: fontWeightFamily(fontFamily, 'semiBold') }]}>Set Pro mode</Text>
-              </Pressable>
-              <Pressable onPress={handleSetDeveloperFreeMode} style={styles.secondaryAction}>
-                <Text style={[styles.secondaryActionText, { fontFamily }]}>Set Free mode</Text>
-              </Pressable>
-            </View>
-            <Pressable onPress={handleUseBillingPlanTier} style={styles.secondaryAction}>
-              <Text style={[styles.secondaryActionText, { fontFamily }]}>Use billing tier</Text>
-            </Pressable>
-
-            <View style={styles.apiDivider} />
-
-            <Text style={[styles.toggleDescription, { fontFamily }]}>Re-run onboarding flow from the beginning.</Text>
-            <Pressable
-              onPress={() => void handleRestartOnboardingForTesting()}
-              style={styles.secondaryAction}
-              disabled={onboardingResetBusy}
-            >
-              <Text style={[styles.secondaryActionText, { fontFamily }]}>
-                {onboardingResetBusy ? 'Starting onboarding...' : 'Start onboarding flow'}
-              </Text>
-            </Pressable>
-
-            <View style={styles.apiDivider} />
-
-            <Text style={[styles.toggleDescription, { fontFamily }]}>
-              Restart the post-onboarding tutorial checklist and coach marks.
-            </Text>
-            <Pressable
-              onPress={() => void handleRestartTutorialForTesting()}
-              style={styles.secondaryAction}
-              disabled={tutorialResetBusy}
-            >
-              <Text style={[styles.secondaryActionText, { fontFamily }]}>
-                {tutorialResetBusy ? 'Starting tutorial...' : 'Start tutorial'}
-              </Text>
-            </Pressable>
-          </View>
-        </View>
-
-        <View style={styles.sectionTitleBlock}>
-          <Text style={[styles.sectionTitle, styles.sectionTitleOutside, { fontFamily: fontWeightFamily(fontFamily, 'semiBold') }]}>
             Notifications
           </Text>
           <View style={[styles.sectionCard, styles.sectionCardBoxed]}>
@@ -1320,24 +1089,6 @@ export function SettingsScreen({ onRestartOnboardingForTesting, onRestartTutoria
                 {notificationPermissionBusy ? 'Checking permission...' : 'Enable notifications'}
               </Text>
             </Pressable>
-            <View style={styles.apiDivider} />
-            <Text style={[styles.toggleDescription, { fontFamily }]}>
-              Send a test reminder for the first one-time task in your list.
-            </Text>
-            <Pressable
-              onPress={() => void handleSendTaskNotificationTest()}
-              style={styles.secondaryAction}
-              disabled={notificationPermissionBusy}
-            >
-              <Text style={[styles.secondaryActionText, { fontFamily }]}>
-                {notificationPermissionBusy ? 'Sending test notification...' : 'Send test task notification'}
-              </Text>
-            </Pressable>
-            <View style={styles.compactActionRow}>
-              <Pressable onPress={handlePreviewTaskNotificationAction} style={styles.compactActionButton}>
-                <Text style={[styles.compactActionButtonText, { fontFamily }]}>Preview quick-complete screen</Text>
-              </Pressable>
-            </View>
           </View>
         </View>
 
@@ -1345,14 +1096,9 @@ export function SettingsScreen({ onRestartOnboardingForTesting, onRestartTutoria
           <Text style={[styles.sectionTitle, styles.sectionTitleOutside, { fontFamily: fontWeightFamily(fontFamily, 'semiBold') }]}>
             Daily check-in times
           </Text>
-          <TutorialAnchor id="settings-daily-checkin-section">
-            <View
-              style={[styles.sectionCard, styles.sectionCardBoxed]}
-              onLayout={(event) => {
-                const nextY = event.nativeEvent.layout.y;
-                setDailyCheckinSectionY((previous) => (previous !== null && Math.abs(previous - nextY) < 1 ? previous : nextY));
-              }}
-            >
+          <View
+            style={[styles.sectionCard, styles.sectionCardBoxed]}
+          >
 
           {timeDrafts.map((draft, index) => (
             <View key={`time-${index}`} style={styles.timeRow}>
@@ -1421,17 +1167,13 @@ export function SettingsScreen({ onRestartOnboardingForTesting, onRestartTutoria
           ) : (
             <>
               <View style={styles.reminderConfigRow}>
-                <TutorialAnchor id="settings-reminder-count-input">
-                  <View style={styles.reminderConfigField}>
+                <View style={styles.reminderConfigField}>
                   <Text style={[styles.toggleDescription, { fontFamily }]}>Reminders per check-in</Text>
                   <TextInput
                     value={dailyReminderCountDraft}
                     onChangeText={(value) => {
                       const normalized = value.replace(/[^0-9]/g, '').slice(0, 2);
                       setDailyReminderCountDraft(normalized);
-                      tutorial.recordStepAction('daily_reminders_count', {
-                        reminderCount: sanitizeNumber(normalized, MAX_DAILY_CHECKIN_REMINDER_COUNT),
-                      });
                     }}
                     keyboardType="number-pad"
                     maxLength={2}
@@ -1440,18 +1182,13 @@ export function SettingsScreen({ onRestartOnboardingForTesting, onRestartTutoria
                     placeholderTextColor={colors.textSecondary}
                   />
                   </View>
-                </TutorialAnchor>
-                <TutorialAnchor id="settings-reminder-interval-input">
-                  <View style={styles.reminderConfigField}>
+                <View style={styles.reminderConfigField}>
                   <Text style={[styles.toggleDescription, { fontFamily }]}>Frequency (minutes)</Text>
                   <TextInput
                     value={dailyReminderIntervalDraft}
                     onChangeText={(value) => {
                       const normalized = value.replace(/[^0-9]/g, '').slice(0, 3);
                       setDailyReminderIntervalDraft(normalized);
-                      tutorial.recordStepAction('daily_reminders_interval', {
-                        reminderIntervalMinutes: sanitizeNumber(normalized, MAX_DAILY_CHECKIN_REMINDER_INTERVAL_MINUTES),
-                      });
                     }}
                     keyboardType="number-pad"
                     maxLength={3}
@@ -1460,7 +1197,6 @@ export function SettingsScreen({ onRestartOnboardingForTesting, onRestartTutoria
                     placeholderTextColor={colors.textSecondary}
                   />
                   </View>
-                </TutorialAnchor>
               </View>
               <Text style={[styles.toggleDescription, { fontFamily }]}>
                 {`Each daily check-in time sends ${sanitizeNumber(dailyReminderCountDraft, MAX_DAILY_CHECKIN_REMINDER_COUNT)} reminders every ${sanitizeNumber(dailyReminderIntervalDraft, MAX_DAILY_CHECKIN_REMINDER_INTERVAL_MINUTES)} minutes.`}
@@ -1475,22 +1211,18 @@ export function SettingsScreen({ onRestartOnboardingForTesting, onRestartTutoria
             <Pressable onPress={handleAddCheckinTime} style={styles.secondaryAction}>
               <Text style={[styles.secondaryActionText, { fontFamily }]}>Add time</Text>
             </Pressable>
-            <TutorialAnchor id="settings-save-schedule" style={styles.inlineActionAnchor}>
-              <Pressable
-                onPress={() => {
-                  tutorial.recordStepAction('daily_reminders_save');
-                  saveCheckinTimes();
-                }}
-                style={styles.primaryAction}
-              >
-                <Text style={[styles.primaryActionText, { fontFamily: fontWeightFamily(fontFamily, 'semiBold') }]}>
-                  Save
-                </Text>
-              </Pressable>
-            </TutorialAnchor>
+            <Pressable
+              onPress={() => {
+                saveCheckinTimes();
+              }}
+              style={styles.primaryAction}
+            >
+              <Text style={[styles.primaryActionText, { fontFamily: fontWeightFamily(fontFamily, 'semiBold') }]}>
+                Save
+              </Text>
+            </Pressable>
           </View>
-            </View>
-          </TutorialAnchor>
+          </View>
         </View>
 
         <View style={styles.sectionCard}>
@@ -1506,6 +1238,63 @@ export function SettingsScreen({ onRestartOnboardingForTesting, onRestartTutoria
               () => setModalState({ mode: 'edit-daily', taskId: task.id })
             )
           )}
+        </View>
+
+        <View style={styles.sectionTitleBlock}>
+          <Text
+            style={[styles.sectionTitle, styles.sectionTitleOutside, { fontFamily: fontWeightFamily(fontFamily, 'semiBold') }]}
+          >
+            Legal
+          </Text>
+          <View style={[styles.sectionCard, styles.sectionCardBoxed]}>
+            <Pressable
+              onPress={() => openLegalDocument('privacy')}
+              style={styles.secondaryAction}
+            >
+              <Text style={[styles.secondaryActionText, { fontFamily }]}>Privacy policy</Text>
+            </Pressable>
+            <Pressable
+              onPress={() => openLegalDocument('terms')}
+              style={styles.secondaryAction}
+            >
+              <Text style={[styles.secondaryActionText, { fontFamily }]}>Terms</Text>
+            </Pressable>
+          </View>
+        </View>
+
+        <View style={styles.sectionTitleBlock}>
+          <Text
+            style={[styles.sectionTitle, styles.sectionTitleOutside, { fontFamily: fontWeightFamily(fontFamily, 'semiBold') }]}
+          >
+            Support
+          </Text>
+          <View style={[styles.sectionCard, styles.sectionCardBoxed]}>
+            <Text style={[styles.toggleDescription, { fontFamily }]}>
+              Send a message and we will reply to you by email.
+            </Text>
+            <TextInput
+              value={supportMessage}
+              onChangeText={setSupportMessage}
+              multiline
+              numberOfLines={5}
+              textAlignVertical="top"
+              autoCapitalize="sentences"
+              placeholder="Describe your issue..."
+              placeholderTextColor={colors.textSecondary}
+              style={[styles.supportMessageInput, { fontFamily }]}
+            />
+            <Pressable
+              onPress={() => {
+                void sendSupportEmail();
+              }}
+              style={[styles.primaryAction, styles.supportAction, supportBusy && styles.supportActionDisabled]}
+              disabled={supportBusy}
+            >
+              <Text style={[styles.primaryActionText, { fontFamily: fontWeightFamily(fontFamily, 'semiBold') }]}>
+                {supportBusy ? 'Preparing email...' : 'Email support'}
+              </Text>
+            </Pressable>
+          </View>
         </View>
 
       </ScrollView>
@@ -1857,6 +1646,25 @@ function createStyles(colors: ThemeColors) {
     secondaryActionText: {
       color: colors.textPrimary,
       fontSize: 14,
+    },
+    supportAction: {
+      marginTop: spacing.sm,
+      borderWidth: 1.2,
+      borderColor: colors.accent,
+    },
+    supportActionDisabled: {
+      opacity: 0.75,
+    },
+    supportMessageInput: {
+      minHeight: 120,
+      backgroundColor: colors.surfaceSoft,
+      borderWidth: 1,
+      borderColor: colors.border,
+      borderRadius: radii.input,
+      color: colors.textPrimary,
+      fontSize: 14,
+      padding: spacing.md,
+      marginBottom: spacing.sm,
     },
     compactActionRow: {
       marginTop: spacing.sm,

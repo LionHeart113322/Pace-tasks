@@ -40,10 +40,7 @@ const TAB_BAR_HEIGHT = Math.round(72 * 0.8);
 type AppNavigatorProps = {
   onReady?: () => void;
   navigationRef: NavigationContainerRefWithCurrent<RootStackParamList>;
-  onRestartOnboardingForTesting?: () => Promise<void>;
-  onRestartTutorialForTesting?: () => Promise<void>;
   onboardingCompletedAtISO?: string;
-  tutorialResetToken?: number;
 };
 
 type MainTabsProps = {
@@ -290,8 +287,6 @@ function MainTabs({ onActiveTabChange, requestedTab, onRequestedTabHandled }: Ma
 }
 
 type TutorialAwareStackProps = {
-  onRestartOnboardingForTesting?: () => Promise<void>;
-  onRestartTutorialForTesting?: () => Promise<void>;
   onActiveTabChange: (tab: keyof MainTabParamList) => void;
   requestedTab: keyof MainTabParamList | null;
   onRequestedTabHandled: () => void;
@@ -300,8 +295,6 @@ type TutorialAwareStackProps = {
 };
 
 function TutorialAwareStack({
-  onRestartOnboardingForTesting,
-  onRestartTutorialForTesting,
   onActiveTabChange,
   requestedTab,
   onRequestedTabHandled,
@@ -316,16 +309,6 @@ function TutorialAwareStack({
   React.useEffect(() => {
     const intent = getNavigationIntent();
     if (!intent || handledIntentIdRef.current === intent.id) {
-      return;
-    }
-
-    if (intent.type === 'open-settings') {
-      const currentRoute = navigationRef.getCurrentRoute()?.name;
-      if (currentRoute !== 'Settings') {
-        navigationRef.navigate('Settings');
-      }
-      handledIntentIdRef.current = intent.id;
-      acknowledgeNavigationIntent(intent.id);
       return;
     }
 
@@ -362,8 +345,6 @@ function TutorialAwareStack({
         >
           {() => (
             <SettingsScreen
-              onRestartOnboardingForTesting={onRestartOnboardingForTesting}
-              onRestartTutorialForTesting={onRestartTutorialForTesting}
             />
           )}
         </Stack.Screen>
@@ -392,10 +373,7 @@ function TutorialAwareStack({
 export function AppNavigator({
   onReady,
   navigationRef,
-  onRestartOnboardingForTesting,
-  onRestartTutorialForTesting,
   onboardingCompletedAtISO,
-  tutorialResetToken,
 }: AppNavigatorProps) {
   const { colors, themeMode } = useAppTheme();
   const [activeTab, setActiveTab] = React.useState<keyof MainTabParamList>('Today');
@@ -403,10 +381,10 @@ export function AppNavigator({
   const [requestedTab, setRequestedTab] = React.useState<keyof MainTabParamList | null>(null);
   const activeSurface = React.useMemo(() => {
     if (activeRouteName === 'Settings') {
-      return 'settings' as const;
+      return 'today' as const;
     }
     if (activeRouteName === 'LegalDocument') {
-      return 'settings' as const;
+      return 'today' as const;
     }
     if (activeRouteName === 'NotificationTaskAction') {
       return 'today' as const;
@@ -460,11 +438,8 @@ export function AppNavigator({
       <TutorialProvider
         onboardingCompletedAtISO={onboardingCompletedAtISO}
         activeSurface={activeSurface}
-        resetToken={tutorialResetToken}
       >
         <TutorialAwareStack
-          onRestartOnboardingForTesting={onRestartOnboardingForTesting}
-          onRestartTutorialForTesting={onRestartTutorialForTesting}
           onActiveTabChange={setActiveTab}
           requestedTab={requestedTab}
           onRequestedTabHandled={() => setRequestedTab(null)}

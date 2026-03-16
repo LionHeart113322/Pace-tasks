@@ -147,6 +147,7 @@ export function HistoryScreen({ scrollToTopSignal = 0 }: HistoryScreenProps) {
   useBlurActiveElementOnWeb(isPopupOpen);
   const mainScrollRef = useRef<ScrollView>(null);
   const popupAnim = useRef(new Animated.Value(0)).current;
+  const [highlightsSectionY, setHighlightsSectionY] = useState<number | null>(null);
 
   useEffect(() => {
     if (scrollToTopSignal <= 0) {
@@ -154,6 +155,19 @@ export function HistoryScreen({ scrollToTopSignal = 0 }: HistoryScreenProps) {
     }
     mainScrollRef.current?.scrollTo({ y: 0, animated: true });
   }, [scrollToTopSignal]);
+
+  // Auto-scroll to highlights section when the tutorial step is active
+  useEffect(() => {
+    if (!isHistoryHighlightsTutorialStep || highlightsSectionY === null) {
+      return;
+    }
+    requestAnimationFrame(() => {
+      mainScrollRef.current?.scrollTo({
+        y: Math.max(0, highlightsSectionY - spacing.md),
+        animated: true,
+      });
+    });
+  }, [isHistoryHighlightsTutorialStep, highlightsSectionY]);
 
   useEffect(() => {
     if (!isPopupOpen) {
@@ -551,7 +565,16 @@ export function HistoryScreen({ scrollToTopSignal = 0 }: HistoryScreenProps) {
 
           if (section.id === 'history-highlights') {
             return (
-              <View key={section.id} style={styles.tasksSection}>
+              <View
+                key={section.id}
+                style={styles.tasksSection}
+                onLayout={(event) => {
+                  const nextY = event.nativeEvent.layout.y;
+                  setHighlightsSectionY((previous) =>
+                    previous !== null && Math.abs(previous - nextY) < 1 ? previous : nextY
+                  );
+                }}
+              >
                 <Text style={[styles.tasksSectionTitle, { fontFamily: fontWeightFamily(fontFamily, 'semiBold') }]}>Highlights</Text>
                 <TutorialAnchor id="history-highlights-section">
                   <Pressable

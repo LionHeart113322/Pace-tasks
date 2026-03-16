@@ -51,7 +51,11 @@ function getWebRedirectUrl(): string {
     return window.location.origin;
   }
 
-  throw new Error('Unable to determine web redirect URL for Google sign in.');
+  throw new Error('Unable to determine the web auth redirect URL.');
+}
+
+function getAuthRedirectUrl(): string {
+  return isWebPlatform() ? getWebRedirectUrl() : SUPABASE_REDIRECT_URL;
 }
 
 function shouldStripOAuthParams(params: URLSearchParams): boolean {
@@ -191,11 +195,14 @@ function isDuplicateEmailSignUpResult(data: {
 export async function signUpWithEmailPassword(input: {
   email: string;
   password: string;
-}): Promise<{ session: Session | null }> {
+}): Promise<{ requiresEmailConfirmation: boolean; session: Session | null }> {
   const client = getSupabaseClient();
   const { data, error } = await client.auth.signUp({
     email: input.email.trim(),
     password: input.password,
+    options: {
+      emailRedirectTo: getAuthRedirectUrl(),
+    },
   });
   if (error) {
     throw error;
@@ -204,6 +211,7 @@ export async function signUpWithEmailPassword(input: {
     throw new Error('An account already exists with this email.');
   }
   return {
+    requiresEmailConfirmation: !data.session,
     session: data.session,
   };
 }
@@ -243,7 +251,7 @@ export async function signInWithGoogle(): Promise<void> {
   const client = getSupabaseClient();
 
   if (isWebPlatform()) {
-    const redirectTo = getWebRedirectUrl();
+    const redirectTo = getAuthRedirectUrl();
     const { data, error } = await withTimeout(
       client.auth.signInWithOAuth({
         provider: 'google',
@@ -275,7 +283,7 @@ export async function signInWithGoogle(): Promise<void> {
     client.auth.signInWithOAuth({
       provider: 'google',
       options: {
-        redirectTo: SUPABASE_REDIRECT_URL,
+        redirectTo: getAuthRedirectUrl(),
         skipBrowserRedirect: true,
         queryParams: {
           prompt: 'select_account',
@@ -302,7 +310,7 @@ export async function signInWithGoogle(): Promise<void> {
   await Linking.openURL(data.url);
 }
 
-export async function completeOAuthSignInFromUrl(url: string): Promise<boolean> {
+export async function completeAuthRedirectFromUrl(url: string): Promise<boolean> {
   if (!url || url.trim().length === 0) {
     return false;
   }
@@ -319,7 +327,7 @@ export async function completeOAuthSignInFromUrl(url: string): Promise<boolean> 
     const { error } = await withTimeout(
       client.auth.exchangeCodeForSession(code.trim()),
       AUTH_TIMEOUT_MS,
-      'Google sign in callback timed out. Please try again.'
+      'Account authentication timed out. Please try again.'
     );
     if (error) {
       throw error;
@@ -337,7 +345,7 @@ export async function completeOAuthSignInFromUrl(url: string): Promise<boolean> 
         refresh_token: refreshToken,
       }),
       AUTH_TIMEOUT_MS,
-      'Google sign in callback timed out. Please try again.'
+      'Account authentication timed out. Please try again.'
     );
     if (error) {
       throw error;
@@ -347,6 +355,10 @@ export async function completeOAuthSignInFromUrl(url: string): Promise<boolean> 
   }
 
   return false;
+}
+
+export async function completeOAuthSignInFromUrl(url: string): Promise<boolean> {
+  return completeAuthRedirectFromUrl(url);
 }
 
 export async function signOutSupabase(): Promise<void> {

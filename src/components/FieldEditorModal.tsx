@@ -6,7 +6,7 @@ import {
   HIGHLIGHT_MAX_LENGTH,
   REFLECTION_NOTE_MAX_LENGTH,
   TASK_TITLE_MAX_LENGTH,
-  sanitizeTaskTitleInput,
+  sanitizeTaskTitleDraftInput,
 } from '../constants/inputLimits';
 import { fontWeightFamily, radii, spacing, type ThemeColors, useAppTheme } from '../theme/theme';
 import { TASK_EDITOR_MODAL_TUTORIAL_ANCHOR_IDS } from '../tutorial/postOnboarding/modalSpotlightTargets';
@@ -385,10 +385,10 @@ export function FieldEditorModal({
                 <TextInput
                   value={taskDraft.title}
                   onChangeText={(nextTitle) => {
-                    const normalizedTitle = sanitizeTaskTitleInput(nextTitle);
+                    const normalizedTitle = sanitizeTaskTitleDraftInput(nextTitle);
                     setTaskDraft((previous) => ({ ...previous, title: normalizedTitle }));
-                    if (normalizedTitle.trim().length > 0) {
-                      tutorial.recordStepAction(taskDraft.taskType === 'daily' ? 'daily_name_task' : 'one_time_name_task', {
+                    if (normalizedTitle.trim().length > 0 && taskDraft.taskType === 'daily') {
+                      tutorial.recordStepAction('daily_name_task', {
                         title: normalizedTitle.trim(),
                       });
                     }
@@ -424,11 +424,6 @@ export function FieldEditorModal({
                         ...previous,
                         important: nextValue,
                       }));
-                      if (taskDraft.taskType === 'one-time') {
-                        tutorial.recordStepAction('one_time_important', {
-                          important: nextValue,
-                        });
-                      }
                     }}
                     trackColor={{ false: colors.borderStrong, true: colors.accent }}
                     thumbColor={colors.surface}
@@ -776,9 +771,11 @@ export function FieldEditorModal({
                   return;
                 }
                 const createdTaskId = saveResult?.ok ? saveResult.value : undefined;
-                tutorial.recordStepAction(taskDraft.taskType === 'daily' ? 'daily_save_task' : 'one_time_save_task', {
-                  taskId: createdTaskId,
-                });
+                if (taskDraft.taskType === 'daily') {
+                  tutorial.recordStepAction('daily_save_task', {
+                    taskId: createdTaskId,
+                  });
+                }
                 onClose();
               }}
                 style={styles.primaryButton}

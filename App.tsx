@@ -50,12 +50,11 @@ import {
 import {
   loadOnboardingState,
   markOnboardingCompleted,
-  resetOnboardingForTesting,
   type OnboardingState,
   type PersonalizationAnswers,
 } from './src/services/onboardingState';
 import {
-  completeOAuthSignInFromUrl,
+  completeAuthRedirectFromUrl,
   getSupabaseSession,
   isSupabaseConfigured,
   onSupabaseAuthStateChange,
@@ -67,7 +66,6 @@ import {
   useAppStore,
 } from './src/store/AppStore';
 import { darkColors, lightColors, useAppTheme } from './src/theme/theme';
-import { createDefaultTutorialState, saveTutorialState } from './src/tutorial/postOnboarding/storage';
 import type { AppState, DailyReminderBurst, DayLog, PlanTier, ProFeatureKey, TaskType } from './src/types/models';
 import { addDays, parseDateISO, sortCheckinTimes, toDateISO } from './src/utils/date';
 
@@ -201,7 +199,7 @@ function parseNotificationTaskActionParams(
   data: Record<string, unknown>
 ): RootStackParamList['NotificationTaskAction'] | undefined {
   const type = toOptionalString(data.type);
-  if (type !== 'due-reminder' && type !== 'overdue-important' && type !== 'due-reminder-test') {
+  if (type !== 'due-reminder' && type !== 'overdue-important') {
     return undefined;
   }
 
@@ -258,7 +256,6 @@ function AppShell() {
   const [activePaywallFeatureKey, setActivePaywallFeatureKey] = useState<ProFeatureKey | undefined>(undefined);
   const [activePaywallScreen, setActivePaywallScreen] = useState<string | undefined>(undefined);
   const [isTrialPurchaseBusy, setIsTrialPurchaseBusy] = useState(false);
-  const [tutorialResetToken, setTutorialResetToken] = useState(0);
   const accountServiceConfigured = isSupabaseConfigured();
   const isOnboardingComplete = Boolean(onboardingState?.completedAtISO);
   const isPaywallVisible = activePaywallSource !== null;
@@ -394,28 +391,6 @@ function AppShell() {
     }
   }, [activePaywallFeatureKey, activePaywallScreen, activePaywallSource, closePaywall, isTrialPurchaseBusy, purchasePlan]);
 
-  const restartOnboardingFromSettings = useCallback(async () => {
-    const next = await resetOnboardingForTesting();
-    setOnboardingState(next);
-    setActivePaywallSource(null);
-    setActivePaywallFeatureKey(undefined);
-    setActivePaywallScreen(undefined);
-    dismissInlinePaywallPrompt();
-    trackEvent('onboarding_reset_for_testing', {
-      source: 'settings',
-    });
-  }, [dismissInlinePaywallPrompt]);
-
-  const restartTutorialFromSettings = useCallback(async () => {
-    const completedAtISO = onboardingState?.completedAtISO ?? new Date().toISOString();
-    const nextTutorialState = createDefaultTutorialState(completedAtISO);
-    await saveTutorialState(nextTutorialState);
-    setTutorialResetToken((previous) => previous + 1);
-    trackEvent('tutorial_reset_for_testing', {
-      source: 'settings',
-    });
-  }, [onboardingState?.completedAtISO]);
-
   useEffect(() => {
     if (!accountServiceConfigured) {
       setAuthSession(null);
@@ -465,7 +440,7 @@ function AppShell() {
       }
 
       try {
-        const handled = await completeOAuthSignInFromUrl(url);
+        const handled = await completeAuthRedirectFromUrl(url);
         if (!handled || !isMounted) {
           return;
         }
@@ -512,6 +487,7 @@ function AppShell() {
     const fallbackPlanTier = billingMode === 'OFF' ? 'free' : billingPlanTier;
     const developerPlanTierOverride = state.monetization.developerPlanTierOverride;
     const nextPlanTier = developerPlanTierOverride ?? PLAN_TIER_PREVIEW_OVERRIDE ?? fallbackPlanTier;
+    console.log('[DEBUG App] setPlanTier effect: nextPlanTier=' + nextPlanTier + ' fallback=' + fallbackPlanTier + ' preview=' + PLAN_TIER_PREVIEW_OVERRIDE + ' devOverride=' + developerPlanTierOverride + ' billingMode=' + billingMode);
     const previousPlanTier = previousPlanTierRef.current;
     if (previousPlanTier !== nextPlanTier) {
       trackEvent('pro_unlock_state_changed', {
@@ -537,6 +513,7 @@ function AppShell() {
   }, [
     billingMode,
     dismissInlinePaywallPrompt,
+    isHydrated,
     setPlanTier,
     state.monetization.developerPlanTierOverride,
     snapshot.status,
@@ -789,6 +766,10 @@ function AppShell() {
     const hasMeaningfulSuccess = totalCompletedTaskCount >= 1 || usageCounters.aiResponsesUsed >= 1;
 
     syncMonetizationDate(now);
+    const installedAt = new Date(onboardingState.installedAtISO).getTime();
+    if (Number.isNaN(installedAt) || now.getTime() - installedAt < 24 * 60 * 60 * 1000) {
+      return;
+    }
 
     if (!promptState.valueMomentShown && hasMeaningfulSuccess && canShowFullScreenPaywall(nowISO)) {
       setValueMomentShown(true);
@@ -797,11 +778,6 @@ function AppShell() {
     }
 
     if (promptState.fallbackShown) {
-      return;
-    }
-
-    const installedAt = new Date(onboardingState.installedAtISO).getTime();
-    if (Number.isNaN(installedAt) || now.getTime() - installedAt < 24 * 60 * 60 * 1000) {
       return;
     }
 
@@ -993,14 +969,11 @@ function AppShell() {
   const appContent = !authSession ? (
     <AuthOnboardingScreen />
   ) : (
-    <AppNavigator
-      onReady={flushPendingNotificationTaskAction}
-      navigationRef={navigationRef}
-      onRestartOnboardingForTesting={restartOnboardingFromSettings}
-      onRestartTutorialForTesting={restartTutorialFromSettings}
-      onboardingCompletedAtISO={onboardingState?.completedAtISO}
-      tutorialResetToken={tutorialResetToken}
-    />
+      <AppNavigator
+        onReady={flushPendingNotificationTaskAction}
+        navigationRef={navigationRef}
+        onboardingCompletedAtISO={onboardingState?.completedAtISO}
+      />
   );
 
   return (
@@ -1014,6 +987,11 @@ function AppShell() {
         title={paywallCopy.title}
         copy={paywallCopy.body}
         bullets={paywallCopy.bullets}
+        previewEyebrow={paywallCopy.preview?.eyebrow}
+        previewTitle={paywallCopy.preview?.title}
+        previewBody={paywallCopy.preview?.body}
+        previewChips={paywallCopy.preview?.chips}
+        offerTitle={paywallCopy.offerTitle}
         reassurance={paywallCopy.reassurance}
         footerActionLabel={paywallCopy.footerActionLabel}
         primaryCtaLabel={paywallCopy.primaryCta}

@@ -19,7 +19,6 @@ export const MIDNIGHT_WARNING_LEAD_MINUTES = 15;
 
 const REMINDER_CHANNEL_ID = 'task-reminders-v1';
 const DAILY_BURST_SCHEMA_VERSION = 'v4';
-const TEST_NOTIFICATION_DELAY_MS = 1200;
 const notificationsSupported = Platform.OS !== 'web';
 type NotificationsModule = typeof import('expo-notifications');
 type NotificationSubscription = { remove: () => void };
@@ -397,26 +396,6 @@ export async function scheduleImportantOverdueReminders(input: {
   }
 
   return notificationIds;
-}
-
-export async function scheduleOneTimeTaskTestNotification(input: {
-  taskId: string;
-  taskTitle: string;
-  dateISO: string;
-}): Promise<string | null> {
-  const trimmedTitle = input.taskTitle.trim() || 'Task';
-  return scheduleAtDate({
-    title: 'Test task notification',
-    body: `Tap to complete "${trimmedTitle}".`,
-    triggerDate: new Date(Date.now() + TEST_NOTIFICATION_DELAY_MS),
-    data: {
-      type: 'due-reminder-test',
-      taskId: input.taskId,
-      dateISO: input.dateISO,
-      taskType: 'one-time',
-      taskTitle: trimmedTitle,
-    },
-  });
 }
 
 export async function scheduleMidnightAutofailWarning(input: {

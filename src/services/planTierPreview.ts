@@ -12,7 +12,11 @@ function parsePlanTierOverride(value: string | undefined): PlanTier | undefined 
 
 const rawPlanTierPreviewOverride = process.env.EXPO_PUBLIC_PLAN_TIER_PREVIEW;
 
+console.log('[DEBUG planTierPreview] raw env value:', JSON.stringify(rawPlanTierPreviewOverride));
+
 export const PLAN_TIER_PREVIEW_OVERRIDE = parsePlanTierOverride(rawPlanTierPreviewOverride);
+
+console.log('[DEBUG planTierPreview] parsed override:', PLAN_TIER_PREVIEW_OVERRIDE);
 
 if (rawPlanTierPreviewOverride && !PLAN_TIER_PREVIEW_OVERRIDE) {
   console.warn(

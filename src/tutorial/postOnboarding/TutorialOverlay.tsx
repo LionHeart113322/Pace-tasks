@@ -1,5 +1,5 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { AccessibilityInfo, Animated, Pressable, StyleSheet, Text, View, useWindowDimensions } from 'react-native';
+import { AccessibilityInfo, Animated, Keyboard, Pressable, StyleSheet, Text, View, useWindowDimensions } from 'react-native';
 import { ChevronDownIcon } from 'react-native-heroicons/outline';
 import Svg, { Path } from 'react-native-svg';
 
@@ -11,10 +11,8 @@ import type { AnchorRect } from './types';
 import { usePostOnboardingTutorial } from './usePostOnboardingTutorial';
 
 const COACH_CARD_HEIGHT = 188;
-const BOTTOM_CARD_SLOT_STEP_IDS = new Set([
-  'daily_add_task',
-  'finish',
-]);
+const CARD_SPOTLIGHT_GAP = 12;
+const MIN_EDGE_INSET = 24;
 
 function isRectWithinBounds(rect: AnchorRect, boundsWidth: number, boundsHeight: number): boolean {
   return (
@@ -32,6 +30,45 @@ function getPrimaryLabel(stepId: string): string {
     return 'Finish';
   }
   return 'Got it';
+}
+
+function computeCardTop(
+  overlayHeight: number,
+  spotlightHole: { y: number; height: number } | null,
+  cardHeight: number,
+): number {
+  const minTop = MIN_EDGE_INSET;
+  const maxTop = Math.max(minTop, overlayHeight - cardHeight - MIN_EDGE_INSET);
+
+  if (!spotlightHole) {
+    // No spotlight: center the card vertically
+    return clampNumber(Math.round((overlayHeight - cardHeight) / 2), minTop, maxTop);
+  }
+
+  const spotlightTop = spotlightHole.y;
+  const spotlightBottom = spotlightHole.y + spotlightHole.height;
+
+  // Space available above and below the spotlight
+  const spaceAbove = spotlightTop - CARD_SPOTLIGHT_GAP;
+  const spaceBelow = overlayHeight - spotlightBottom - CARD_SPOTLIGHT_GAP;
+
+  if (spaceBelow >= cardHeight) {
+    // Place below the spotlight, centered in the available space
+    const belowCenter = spotlightBottom + CARD_SPOTLIGHT_GAP + (spaceBelow - cardHeight) / 2;
+    return clampNumber(Math.round(belowCenter), minTop, maxTop);
+  }
+
+  if (spaceAbove >= cardHeight) {
+    // Place above the spotlight, centered in the available space
+    const aboveCenter = (spaceAbove - cardHeight) / 2;
+    return clampNumber(Math.round(aboveCenter), minTop, maxTop);
+  }
+
+  // Neither side has enough room — pick the larger side
+  if (spaceBelow >= spaceAbove) {
+    return clampNumber(Math.round(spotlightBottom + CARD_SPOTLIGHT_GAP), minTop, maxTop);
+  }
+  return clampNumber(Math.round(spotlightTop - CARD_SPOTLIGHT_GAP - cardHeight), minTop, maxTop);
 }
 
 export function TutorialOverlay() {
@@ -149,23 +186,26 @@ export function TutorialOverlay() {
     });
   }, [measureOverlayRect, shouldRenderOverlay, overlayWidth, overlayHeight]);
 
+  // Dismiss keyboard when tutorial overlay appears so it doesn't cover UI
+  useEffect(() => {
+    if (shouldRenderOverlay && visibleStep) {
+      Keyboard.dismiss();
+    }
+  }, [shouldRenderOverlay, visibleStep]);
+
   if (!visibleStep || !shouldRenderOverlay) {
     return null;
   }
 
-  const safeInset = spacing.sm;
   const cardHeight = COACH_CARD_HEIGHT;
   const cardWidth = Math.min(overlayWidth - spacing.md * 2, 380);
   const cardLeft = clampNumber(
     (overlayWidth - cardWidth) / 2,
-    safeInset,
-    Math.max(safeInset, overlayWidth - cardWidth - safeInset)
+    MIN_EDGE_INSET,
+    Math.max(MIN_EDGE_INSET, overlayWidth - cardWidth - MIN_EDGE_INSET)
   );
-  const cardMinTop = safeInset;
-  const cardMaxTop = Math.max(cardMinTop, overlayHeight - cardHeight - safeInset);
-  const topSlotTop = clampNumber(spacing.lg, cardMinTop, cardMaxTop);
-  const bottomSlotTop = clampNumber(overlayHeight - cardHeight - spacing.lg, cardMinTop, cardMaxTop);
-  const resolvedCardTop = BOTTOM_CARD_SLOT_STEP_IDS.has(visibleStep.id) ? bottomSlotTop : topSlotTop;
+  const resolvedCardTop = computeCardTop(overlayHeight, spotlightHole, cardHeight);
+
   const arrowLeft = spotlightHole
     ? clampNumber(spotlightHole.x + spotlightHole.width / 2 - 17, 8, Math.max(8, overlayWidth - 42))
     : 8;

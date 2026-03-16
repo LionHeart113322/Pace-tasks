@@ -25,9 +25,22 @@ function isISODate(value: unknown): value is string {
   return !Number.isNaN(new Date(value).getTime());
 }
 
+const REMOVED_STEP_ID_MIGRATION: Record<string, TutorialStepId> = {
+  one_time_add_task: 'one_time_behavior',
+  one_time_name_task: 'one_time_behavior',
+  one_time_important: 'one_time_behavior',
+  one_time_save_task: 'one_time_behavior',
+};
+
 function sanitizeStepId(value: unknown): TutorialStepId {
-  if (typeof value === 'string' && VALID_STEP_IDS.includes(value as TutorialStepId)) {
-    return value as TutorialStepId;
+  if (typeof value === 'string') {
+    if (VALID_STEP_IDS.includes(value as TutorialStepId)) {
+      return value as TutorialStepId;
+    }
+    const migrated = REMOVED_STEP_ID_MIGRATION[value];
+    if (migrated) {
+      return migrated;
+    }
   }
   return 'daily_add_task';
 }
@@ -154,7 +167,6 @@ export function createDefaultTutorialState(onboardingCompletedAtISO?: string): P
       values: {},
       sources: {},
     },
-    settingsDraft: {},
     onboardingCompletedAtISO: isISODate(onboardingCompletedAtISO) ? onboardingCompletedAtISO : undefined,
     updatedAtISO: nowISO,
   };
@@ -206,25 +218,6 @@ function normalizeTutorialState(
     stepStatusById: sanitizeStepStatusById(raw.stepStatusById),
     dailyDraft: sanitizeTutorialTaskDraftState(raw.dailyDraft),
     oneTimeDraft: sanitizeTutorialTaskDraftState(raw.oneTimeDraft),
-    settingsDraft:
-      raw.settingsDraft && typeof raw.settingsDraft === 'object'
-        ? {
-            reminderCount:
-              typeof (raw.settingsDraft as { reminderCount?: unknown }).reminderCount === 'number'
-                ? ((raw.settingsDraft as { reminderCount: number }).reminderCount as number)
-                : undefined,
-            reminderCountSource: sanitizeFieldSource(
-              (raw.settingsDraft as { reminderCountSource?: unknown }).reminderCountSource
-            ),
-            reminderIntervalMinutes:
-              typeof (raw.settingsDraft as { reminderIntervalMinutes?: unknown }).reminderIntervalMinutes === 'number'
-                ? ((raw.settingsDraft as { reminderIntervalMinutes: number }).reminderIntervalMinutes as number)
-                : undefined,
-            reminderIntervalMinutesSource: sanitizeFieldSource(
-              (raw.settingsDraft as { reminderIntervalMinutesSource?: unknown }).reminderIntervalMinutesSource
-            ),
-          }
-        : {},
     onboardingCompletedAtISO: normalizedOnboardingCompletedAtISO,
     startedAtISO: isISODate(raw.startedAtISO) ? raw.startedAtISO : undefined,
     skippedAtISO: isISODate(raw.skippedAtISO) ? raw.skippedAtISO : undefined,

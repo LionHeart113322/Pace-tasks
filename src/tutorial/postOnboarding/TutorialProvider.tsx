@@ -2,11 +2,8 @@ import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import type { View } from 'react-native';
 
 import {
-  DEFAULT_TASK_REMINDER_COUNT,
-  DEFAULT_TASK_REMINDER_INTERVAL_MINUTES,
   type WeekdayIndex,
 } from '../../types/models';
-import { toDateISO } from '../../utils/date';
 import { useAppStore } from '../../store/AppStore';
 import { getNextStepId, getStepById, POST_ONBOARDING_TUTORIAL_RELEASE_ISO, POST_ONBOARDING_TUTORIAL_STEPS } from './flow';
 import { createDefaultTutorialState, loadTutorialState, saveTutorialState } from './storage';
@@ -30,7 +27,6 @@ type TutorialProviderProps = {
   children: React.ReactNode;
   onboardingCompletedAtISO?: string;
   activeSurface?: TutorialActiveSurface;
-  resetToken?: number;
 };
 
 const DAILY_PLACEHOLDER_TITLE = 'Placeholder daily task';
@@ -161,11 +157,10 @@ function asCheckinTime(value: unknown): { hour: number; minute: number } | undef
 
 export const PostOnboardingTutorialContext = React.createContext<PostOnboardingTutorialContextValue | null>(null);
 
-export function TutorialProvider({ children, onboardingCompletedAtISO, activeSurface, resetToken }: TutorialProviderProps) {
+export function TutorialProvider({ children, onboardingCompletedAtISO, activeSurface }: TutorialProviderProps) {
   const {
     state: appState,
     addDailyTask,
-    addOneTimeTask,
     removeDailyTask,
     removeOneTimeTask,
   } = useAppStore();
@@ -204,7 +199,7 @@ export function TutorialProvider({ children, onboardingCompletedAtISO, activeSur
     return () => {
       isMounted = false;
     };
-  }, [onboardingCompletedAtISO, resetToken]);
+  }, [onboardingCompletedAtISO]);
 
   useEffect(() => {
     if (!isHydrated) {
@@ -284,8 +279,6 @@ export function TutorialProvider({ children, onboardingCompletedAtISO, activeSur
     const intent: TutorialNavigationIntent =
       step.surface === 'history'
         ? { id: nextIntentId(), type: 'switch-tab', tab: 'History' }
-        : step.surface === 'settings'
-        ? { id: nextIntentId(), type: 'open-settings' }
         : { id: nextIntentId(), type: 'switch-tab', tab: 'Today' };
 
     setNavigationIntent(intent);
@@ -330,7 +323,9 @@ export function TutorialProvider({ children, onboardingCompletedAtISO, activeSur
         measureAnchor(anchorId);
         return;
       }
-      measureAnchor(currentStep.anchorId);
+      if (currentStep.anchorId) {
+        measureAnchor(currentStep.anchorId);
+      }
       if (currentStep.fallbackAnchorId) {
         measureAnchor(currentStep.fallbackAnchorId);
       }
@@ -367,25 +362,22 @@ export function TutorialProvider({ children, onboardingCompletedAtISO, activeSur
     }
 
     const runMeasurement = () => {
-      measureAnchor(currentStep.anchorId);
+      if (currentStep.anchorId) {
+        measureAnchor(currentStep.anchorId);
+      }
       if (currentStep.fallbackAnchorId) {
         measureAnchor(currentStep.fallbackAnchorId);
       }
     };
 
     runMeasurement();
-    const interval = setInterval(runMeasurement, 140);
-
-    return () => {
-      clearInterval(interval);
-    };
   }, [currentStep.anchorId, currentStep.fallbackAnchorId, measureAnchor, overlayAllowed]);
 
   const resolvedActiveAnchorId = useMemo<TutorialAnchorId | null>(() => {
     if (!overlayAllowed || !isCoachReady) {
       return null;
     }
-    if (anchorRects[currentStep.anchorId]) {
+    if (currentStep.anchorId && anchorRects[currentStep.anchorId]) {
       return currentStep.anchorId;
     }
     if (currentStep.fallbackAnchorId && anchorRects[currentStep.fallbackAnchorId]) {
@@ -409,9 +401,7 @@ export function TutorialProvider({ children, onboardingCompletedAtISO, activeSur
       if (previous && previous.stepId === currentStep.id) {
         const shouldPromoteToPrimaryAnchor =
           previous.anchorId !== currentStep.anchorId && resolvedActiveAnchorId === currentStep.anchorId;
-        const shouldRefreshSameAnchorRect =
-          previous.anchorId === resolvedActiveAnchorId && !isRectEqual(previous.rect, resolvedActiveAnchorRect);
-        if (!shouldPromoteToPrimaryAnchor && !shouldRefreshSameAnchorRect) {
+        if (!shouldPromoteToPrimaryAnchor) {
           return previous;
         }
       }
@@ -473,9 +463,8 @@ export function TutorialProvider({ children, onboardingCompletedAtISO, activeSur
 
         let nextDailyDraft = previous.dailyDraft;
         let nextOneTimeDraft = previous.oneTimeDraft;
-        let nextSettingsDraft = previous.settingsDraft;
-        let shouldAdvance = true;
-        const data = payload ?? {};
+          let shouldAdvance = true;
+          const data = payload ?? {};
 
         switch (stepId) {
           case 'daily_name_task': {
@@ -525,55 +514,6 @@ export function TutorialProvider({ children, onboardingCompletedAtISO, activeSur
             };
             break;
           }
-          case 'one_time_name_task': {
-            const title = asString(data.title);
-            if (title) {
-              nextOneTimeDraft = withDraftField(nextOneTimeDraft, 'title', title, 'user');
-            }
-            break;
-          }
-          case 'one_time_important': {
-            const important = asBoolean(data.important);
-            if (important !== undefined) {
-              nextOneTimeDraft = withDraftField(nextOneTimeDraft, 'important', important, 'user');
-            }
-            break;
-          }
-          case 'one_time_save_task': {
-            const taskId = asString(data.taskId);
-            if (!taskId) {
-              shouldAdvance = false;
-              break;
-            }
-            nextOneTimeDraft = {
-              ...nextOneTimeDraft,
-              taskId,
-              cleanupCandidateTaskId: hasPlaceholderField(nextOneTimeDraft) ? taskId : nextOneTimeDraft.cleanupCandidateTaskId,
-            };
-            break;
-          }
-          case 'daily_reminders_count': {
-            const reminderCount = asNumber(data.reminderCount);
-            if (reminderCount !== undefined) {
-              nextSettingsDraft = {
-                ...nextSettingsDraft,
-                reminderCount,
-                reminderCountSource: 'user',
-              };
-            }
-            break;
-          }
-          case 'daily_reminders_interval': {
-            const reminderIntervalMinutes = asNumber(data.reminderIntervalMinutes);
-            if (reminderIntervalMinutes !== undefined) {
-              nextSettingsDraft = {
-                ...nextSettingsDraft,
-                reminderIntervalMinutes,
-                reminderIntervalMinutesSource: 'user',
-              };
-            }
-            break;
-          }
           default:
             break;
         }
@@ -585,7 +525,6 @@ export function TutorialProvider({ children, onboardingCompletedAtISO, activeSur
         return markStepAndAdvance(previous, stepId, 'completed', {
           dailyDraft: nextDailyDraft,
           oneTimeDraft: nextOneTimeDraft,
-          settingsDraft: nextSettingsDraft,
         });
       });
     },
@@ -602,7 +541,6 @@ export function TutorialProvider({ children, onboardingCompletedAtISO, activeSur
       const step = getStepById(stepId);
       let nextDailyDraft = previous.dailyDraft;
       let nextOneTimeDraft = previous.oneTimeDraft;
-      let nextSettingsDraft = previous.settingsDraft;
 
       let completionStatus: TutorialStepStatus =
         step.completionMode === 'got-it-only' ? 'completed' : previous.stepStatusById[stepId];
@@ -704,77 +642,6 @@ export function TutorialProvider({ children, onboardingCompletedAtISO, activeSur
             }
             break;
           }
-          case 'one_time_name_task':
-            nextOneTimeDraft = withDraftField(
-              nextOneTimeDraft,
-              'title',
-              nextOneTimeDraft.values.title ?? ONE_TIME_PLACEHOLDER_TITLE,
-              'placeholder'
-            );
-            break;
-          case 'one_time_important':
-            nextOneTimeDraft = withDraftField(
-              nextOneTimeDraft,
-              'important',
-              nextOneTimeDraft.values.important ?? true,
-              'placeholder'
-            );
-            break;
-          case 'one_time_save_task': {
-            const dateISO = nextOneTimeDraft.values.dateISO ?? toDateISO(new Date());
-            const title = nextOneTimeDraft.values.title ?? ONE_TIME_PLACEHOLDER_TITLE;
-            const important = nextOneTimeDraft.values.important ?? true;
-
-            nextOneTimeDraft = withDraftField(nextOneTimeDraft, 'title', title, nextOneTimeDraft.sources.title ?? 'placeholder');
-            nextOneTimeDraft = withDraftField(
-              nextOneTimeDraft,
-              'important',
-              important,
-              nextOneTimeDraft.sources.important ?? 'placeholder'
-            );
-            nextOneTimeDraft = withDraftField(
-              nextOneTimeDraft,
-              'dateISO',
-              dateISO,
-              nextOneTimeDraft.sources.dateISO ?? 'placeholder'
-            );
-
-            if (!nextOneTimeDraft.taskId) {
-              const addOneTimeResult = addOneTimeTask({
-                title,
-                important,
-                dueTime: undefined,
-                remindersEnabled: false,
-                reminderCount: DEFAULT_TASK_REMINDER_COUNT,
-                reminderIntervalMinutes: DEFAULT_TASK_REMINDER_INTERVAL_MINUTES,
-                dateISO,
-              });
-              if (addOneTimeResult.ok && addOneTimeResult.value) {
-                nextOneTimeDraft = {
-                  ...nextOneTimeDraft,
-                  taskId: addOneTimeResult.value,
-                  cleanupCandidateTaskId: hasPlaceholderField(nextOneTimeDraft)
-                    ? addOneTimeResult.value
-                    : nextOneTimeDraft.cleanupCandidateTaskId,
-                };
-              }
-            }
-            break;
-          }
-          case 'daily_reminders_count':
-            nextSettingsDraft = {
-              ...nextSettingsDraft,
-              reminderCount: nextSettingsDraft.reminderCount ?? DAILY_PLACEHOLDER_REMINDER_COUNT,
-              reminderCountSource: nextSettingsDraft.reminderCountSource ?? 'placeholder',
-            };
-            break;
-          case 'daily_reminders_interval':
-            nextSettingsDraft = {
-              ...nextSettingsDraft,
-              reminderIntervalMinutes: nextSettingsDraft.reminderIntervalMinutes ?? DAILY_PLACEHOLDER_REMINDER_INTERVAL,
-              reminderIntervalMinutesSource: nextSettingsDraft.reminderIntervalMinutesSource ?? 'placeholder',
-            };
-            break;
           default:
             break;
         }
@@ -783,10 +650,9 @@ export function TutorialProvider({ children, onboardingCompletedAtISO, activeSur
       return markStepAndAdvance(previous, stepId, completionStatus, {
         dailyDraft: nextDailyDraft,
         oneTimeDraft: nextOneTimeDraft,
-        settingsDraft: nextSettingsDraft,
       });
     });
-  }, [addDailyTask, addOneTimeTask, markStepAndAdvance]);
+  }, [addDailyTask, markStepAndAdvance]);
 
   const skipTutorial = useCallback(() => {
     setTutorialState((previous) => {

@@ -14,7 +14,7 @@ import {
 } from 'react-native';
 
 import { trackEvent } from '../services/analytics';
-import { TASK_TITLE_MAX_LENGTH, sanitizeTaskTitleInput } from '../constants/inputLimits';
+import { TASK_TITLE_MAX_LENGTH, sanitizeTaskTitleDraftInput } from '../constants/inputLimits';
 import {
   type BlockerType,
   type NudgeWindow,
@@ -391,7 +391,7 @@ export function ActivationOnboardingScreen({ onboardingState, onComplete }: Acti
           <Text style={[styles.fieldLabel, { fontFamily: fontWeightFamily(fontFamily, 'semiBold') }]}>Task title</Text>
           <TextInput
             value={taskTitle}
-            onChangeText={(value) => setTaskTitle(sanitizeTaskTitleInput(value))}
+            onChangeText={(value) => setTaskTitle(sanitizeTaskTitleDraftInput(value))}
             placeholder="Write your first task"
             maxLength={TASK_TITLE_MAX_LENGTH}
             placeholderTextColor={TEXT_SECONDARY}

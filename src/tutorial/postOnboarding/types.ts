@@ -4,7 +4,7 @@ import type { CheckinTime, WeekdayIndex } from '../../types/models';
 
 export type TutorialStatus = 'not-started' | 'in-progress' | 'skipped' | 'completed';
 export type TutorialStepStatus = 'pending' | 'completed' | 'skipped-with-placeholder';
-export type TutorialSurface = 'today' | 'history' | 'settings';
+export type TutorialSurface = 'today' | 'history';
 export type TutorialActiveSurface = TutorialSurface | 'ai';
 export type TutorialFieldSource = 'user' | 'placeholder';
 
@@ -16,18 +16,10 @@ export type TutorialStepId =
   | 'daily_weekdays'
   | 'daily_save_task'
   | 'voice_add_task'
-  | 'one_time_add_task'
-  | 'one_time_name_task'
-  | 'one_time_important'
-  | 'one_time_save_task'
   | 'one_time_behavior'
   | 'need_help'
   | 'daily_highlights_today'
   | 'daily_highlights_history'
-  | 'daily_reminders_settings_intro'
-  | 'daily_reminders_count'
-  | 'daily_reminders_interval'
-  | 'daily_reminders_save'
   | 'finish';
 
 export type TutorialAnchorId =
@@ -43,12 +35,7 @@ export type TutorialAnchorId =
   | 'modal-due-time-toggle'
   | 'modal-reminders-toggle'
   | 'modal-weekdays-selector'
-  | 'modal-task-save-button'
-  | 'settings-daily-checkin-section'
-  | 'settings-reminder-count-input'
-  | 'settings-reminder-interval-input'
-  | 'settings-save-schedule'
-  | 'settings-back-button';
+  | 'modal-task-save-button';
 
 export type TutorialTaskDraftValues = {
   title?: string;
@@ -79,16 +66,8 @@ export type TutorialTaskDraftState = {
   sources: TutorialTaskDraftSources;
 };
 
-export type TutorialSettingsDraftState = {
-  reminderCount?: number;
-  reminderCountSource?: TutorialFieldSource;
-  reminderIntervalMinutes?: number;
-  reminderIntervalMinutesSource?: TutorialFieldSource;
-};
-
 export type TutorialNavigationIntent =
   | { id: string; type: 'switch-tab'; tab: 'Today' | 'History' | 'AI' }
-  | { id: string; type: 'open-settings' }
   | { id: string; type: 'return-today' };
 
 export type PostOnboardingTutorialState = {
@@ -98,7 +77,6 @@ export type PostOnboardingTutorialState = {
   stepStatusById: Record<TutorialStepId, TutorialStepStatus>;
   dailyDraft: TutorialTaskDraftState;
   oneTimeDraft: TutorialTaskDraftState;
-  settingsDraft: TutorialSettingsDraftState;
   onboardingCompletedAtISO?: string;
   startedAtISO?: string;
   skippedAtISO?: string;
@@ -119,7 +97,7 @@ export type TutorialStepDefinition = {
   title: string;
   body: string;
   checklistLabel: string;
-  anchorId: TutorialAnchorId;
+  anchorId?: TutorialAnchorId;
   fallbackAnchorId?: TutorialAnchorId;
   required: boolean;
   surface: TutorialSurface;

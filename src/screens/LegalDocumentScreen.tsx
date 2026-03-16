@@ -1,5 +1,5 @@
-import React from 'react';
-import { Alert, Linking, Pressable, ScrollView, StyleSheet, Text, View } from 'react-native';
+import React, { useState } from 'react';
+import { Alert, Linking, Pressable, ScrollView, StyleSheet, Text, TextInput, View } from 'react-native';
 import { useNavigation, useRoute } from '@react-navigation/native';
 import type { RouteProp } from '@react-navigation/native';
 import type { NativeStackNavigationProp } from '@react-navigation/native-stack';
@@ -13,7 +13,6 @@ import { fontWeightFamily, spacing, type ThemeColors, useAppTheme } from '../the
 type LegalDocumentRoute = RouteProp<RootStackParamList, 'LegalDocument'>;
 type RootNavigation = NativeStackNavigationProp<RootStackParamList>;
 
-const SUPPORT_URL = (process.env.EXPO_PUBLIC_SUPPORT_URL ?? '').trim();
 const SUPPORT_EMAIL = (process.env.EXPO_PUBLIC_SUPPORT_EMAIL ?? '').trim();
 const PRIVACY_POLICY_URL = (process.env.EXPO_PUBLIC_PRIVACY_POLICY_URL ?? '').trim();
 const TERMS_URL = (process.env.EXPO_PUBLIC_TERMS_URL ?? '').trim();
@@ -31,6 +30,8 @@ export function LegalDocumentScreen() {
   const { colors } = useAppTheme();
   const styles = React.useMemo(() => createStyles(colors), [colors]);
   const fontFamily = 'Nunito_500Medium';
+  const [supportMessage, setSupportMessage] = useState('');
+  const [supportBusy, setSupportBusy] = useState(false);
 
   const openExternalUrl = React.useCallback(async (label: string, url: string) => {
     if (!url) {
@@ -50,14 +51,40 @@ export function LegalDocumentScreen() {
     }
   }, []);
 
-  const openSupportEmail = React.useCallback(async () => {
-    if (!SUPPORT_EMAIL) {
-      Alert.alert('Support email unavailable', 'Support email is not configured for this build.');
+  const sendSupportEmail = async () => {
+    if (!supportMessage.trim()) {
+      Alert.alert('Support message required', 'Please describe what you need help with before sending.');
       return;
     }
 
-    await openExternalUrl('Support email', `mailto:${SUPPORT_EMAIL}`);
-  }, [openExternalUrl]);
+    setSupportBusy(true);
+    if (!SUPPORT_EMAIL) {
+      Alert.alert('Support email unavailable', 'Support email is not configured for this build.');
+      setSupportBusy(false);
+      return;
+    }
+
+    try {
+      const subject = 'Pace support request';
+      const body = [
+        'Hi support team,',
+        '',
+        supportMessage.trim(),
+      ].join('\n');
+      const mailtoUrl = `mailto:${encodeURIComponent(SUPPORT_EMAIL)}?subject=${encodeURIComponent(subject)}&body=${encodeURIComponent(body)}`;
+      const canOpen = await Linking.canOpenURL(mailtoUrl);
+      if (!canOpen) {
+        Alert.alert('Could not open email', 'No email app is configured on this device.');
+        return;
+      }
+      await Linking.openURL(mailtoUrl);
+      setSupportMessage('');
+    } catch (error) {
+      Alert.alert('Could not open support email', getErrorMessage(error));
+    } finally {
+      setSupportBusy(false);
+    }
+  };
 
   if (route.params.type === 'support') {
     return (
@@ -73,25 +100,28 @@ export function LegalDocumentScreen() {
 
           <View style={styles.card}>
             <Text style={[styles.paragraph, { fontFamily }]}>
-              If you need help with billing, account access, sync issues, or privacy requests, use one of the support options below.
+              If you need help with billing, account access, sync issues, or privacy requests, send us the details below.
             </Text>
+            <TextInput
+              value={supportMessage}
+              onChangeText={setSupportMessage}
+              multiline
+              numberOfLines={5}
+              textAlignVertical="top"
+              autoCapitalize="sentences"
+              placeholder="Describe your issue..."
+              placeholderTextColor={colors.textSecondary}
+              style={[styles.supportMessageInput, { fontFamily }]}
+            />
 
             <Pressable
               onPress={() => {
-                void openExternalUrl('Support page', SUPPORT_URL);
+                void sendSupportEmail();
               }}
-              style={styles.actionButton}
+              style={[styles.actionButton, styles.supportAction, supportBusy && styles.supportActionDisabled]}
+              disabled={supportBusy}
             >
-              <Text style={[styles.actionText, { fontFamily }]}>Open support page</Text>
-            </Pressable>
-
-            <Pressable
-              onPress={() => {
-                void openSupportEmail();
-              }}
-              style={styles.actionButton}
-            >
-              <Text style={[styles.actionText, { fontFamily }]}>Email support</Text>
+              <Text style={[styles.supportActionText, { fontFamily }]}>{supportBusy ? 'Preparing email...' : 'Email support'}</Text>
             </Pressable>
 
             {SUPPORT_EMAIL ? (
@@ -205,6 +235,31 @@ function createStyles(colors: ThemeColors) {
     metaText: {
       fontSize: 13,
       color: colors.textSecondary,
+    },
+    supportMessageInput: {
+      marginBottom: spacing.sm,
+      minHeight: 120,
+      backgroundColor: colors.surfaceSoft,
+      borderRadius: 12,
+      borderWidth: 1,
+      borderColor: colors.border,
+      color: colors.textPrimary,
+      fontSize: 14,
+      padding: spacing.md,
+      textAlignVertical: 'top',
+    },
+    supportAction: {
+      borderWidth: 1.2,
+      borderColor: colors.accent,
+      backgroundColor: colors.accent,
+    },
+    supportActionText: {
+      color: colors.textOnAccent,
+      fontSize: 14,
+      textAlign: 'center',
+    },
+    supportActionDisabled: {
+      opacity: 0.75,
     },
     actionButton: {
       borderWidth: 1,

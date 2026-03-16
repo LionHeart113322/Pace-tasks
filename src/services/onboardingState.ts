@@ -123,14 +123,3 @@ export async function markOnboardingCompleted(answers?: PersonalizationAnswers):
   });
 }
 
-export async function resetOnboardingForTesting(): Promise<OnboardingState> {
-  const current = await loadOnboardingState();
-  const next: OnboardingState = {
-    ...current,
-    completedAtISO: undefined,
-    paywallShownAtISO: undefined,
-    personalization: undefined,
-  };
-  await saveOnboardingState(next);
-  return next;
-}

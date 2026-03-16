@@ -22,13 +22,28 @@ export type FeatureGateResult = {
 export type PaywallSource = 'value_moment' | 'limit' | 'fallback';
 export type PaywallSurface = 'fullscreen' | 'inline';
 
+export type PaywallBullet = {
+  text: string;
+  detail?: string;
+  highlight?: boolean;
+};
+
+export type PaywallPreview = {
+  eyebrow?: string;
+  title: string;
+  body: string;
+  chips?: string[];
+};
+
 export type PaywallCopy = {
   eyebrow: string;
   title: string;
   body: string;
   primaryCta: string;
   secondaryCta: string;
-  bullets: string[];
+  bullets: PaywallBullet[];
+  preview?: PaywallPreview;
+  offerTitle?: string;
   reassurance?: string;
   footerActionLabel?: string;
 };
@@ -208,67 +223,196 @@ export function getTotalCompletedTaskCount(state: AppState): number {
   }, 0);
 }
 
-function limitCopyForFeature(featureKey: ProFeatureKey): Pick<PaywallCopy, 'title' | 'body' | 'bullets'> {
+function limitCopyForFeature(featureKey: ProFeatureKey): Pick<PaywallCopy, 'title' | 'body' | 'bullets' | 'preview'> {
   if (featureKey === 'ai_coach') {
     return {
-      title: 'AI Coach is locked on Free.',
-      body: 'Get guided next steps, task follow-ups, and day/week summaries.',
+      title: 'Stop staring at your list.\nStart moving on it.',
+      body: 'Pace Pro turns "What should I do?" into one clear next step, then helps you keep going.',
+      preview: {
+        eyebrow: 'What AI Coach does',
+        title: 'Next step: read 10 pages',
+        body: 'One concrete move now. Automatic check-ins if you stall. A weekly summary so progress feels real.',
+        chips: ['1 clear next step', 'Momentum check-ins', 'Weekly progress'],
+      },
       bullets: [
-        'Fast next-step coaching on stuck tasks',
-        'Follow-up guidance when momentum slips',
-        'Day and week summaries for progress clarity',
+        {
+          text: 'Get unstuck fast',
+          detail: 'Tap Need help and Pace picks the best next action instead of another vague suggestion.',
+          highlight: true,
+        },
+        {
+          text: 'Lose less momentum',
+          detail: 'Automatic check-ins notice when you drift and pull you back sooner.',
+          highlight: true,
+        },
+        {
+          text: 'Build consistency',
+          detail: 'Weekly reports make progress visible so you stay motivated.',
+          highlight: true,
+        },
+        {
+          text: 'Ask anytime',
+          detail: 'Use AI Coach whenever you need help deciding what matters next.',
+        },
       ],
     };
   }
+
   if (featureKey === 'voice_commands') {
     return {
-      title: 'Voice command boost is locked.',
-      body: 'Use voice to add, remove, and organize tasks quickly.',
+      title: 'Capture tasks before they disappear.',
+      body: 'Say it once. Pace adds, organizes, and updates tasks without slowing you down.',
+      preview: {
+        eyebrow: 'What voice unlocks',
+        title: 'Add or update tasks while moving',
+        body: 'Use your voice when typing is slow, awkward, or impossible.',
+        chips: ['Hands-free capture', 'Quick edits', 'Faster input'],
+      },
       bullets: [
-        'Capture tasks hands-free in seconds',
-        'Natural-language add/remove commands',
-        'Faster inbox cleanup without typing',
+        {
+          text: 'Capture tasks instantly',
+          detail: 'Add ideas the moment they show up instead of hoping you remember later.',
+          highlight: true,
+        },
+        {
+          text: 'Manage your day without typing',
+          detail: 'Reorder, update, and clean up tasks while your hands stay busy.',
+          highlight: true,
+        },
+        {
+          text: 'Stay in the moment',
+          detail: 'Useful while walking, cooking, commuting, or in the middle of work.',
+          highlight: true,
+        },
+        {
+          text: 'Talk naturally',
+          detail: 'Use normal language instead of rigid commands.',
+        },
       ],
     };
   }
+
   if (featureKey === 'smart_reminders') {
     return {
-      title: 'Advanced reminders are locked.',
-      body: 'Run reminder sequences and overdue escalation so tasks do not drift.',
+      title: 'Do not let important tasks fade out.',
+      body: 'Pace Pro follows up until the thing actually gets done, not just until one reminder is ignored.',
+      preview: {
+        eyebrow: 'What changes with Pro',
+        title: 'More follow-through, fewer forgotten tasks',
+        body: 'Reminder bursts and overdue nudges keep pressure on the right tasks at the right time.',
+        chips: ['Reminder bursts', 'Overdue follow-up', 'Priority-aware nudges'],
+      },
       bullets: [
-        'Multiple reminders before due time',
-        'Higher-frequency reminder sequences',
-        'Overdue escalation for high-priority tasks',
+        {
+          text: 'Follow up automatically',
+          detail: 'A task can get more than one nudge, so one missed notification does not end the chain.',
+          highlight: true,
+        },
+        {
+          text: 'Escalate when it matters',
+          detail: 'Overdue and important tasks get stronger follow-up before they drift too far.',
+          highlight: true,
+        },
+        {
+          text: 'Match the task',
+          detail: 'Reminder timing can reflect the urgency of the work, not a one-size-fits-all rule.',
+          highlight: true,
+        },
+        {
+          text: 'Rely less on memory',
+          detail: 'Let Pace hold the follow-up pressure so you do not have to.',
+        },
       ],
     };
   }
+
   if (featureKey === 'cloud_sync') {
     return {
-      title: 'Cloud backup is locked.',
-      body: 'Keep your task system synced and protected across devices.',
+      title: 'Your tasks, safe and always with you.',
+      body: 'Automatic cloud backup keeps your progress available even if you switch phones or reinstall the app.',
+      preview: {
+        eyebrow: 'What cloud sync solves',
+        title: 'Your system survives new phones and bad luck',
+        body: 'Tasks, history, and progress stay tied to your account instead of one device.',
+        chips: ['Backup', 'Restore', 'Cross-device safety'],
+      },
       bullets: [
-        'Automatic backup protection',
-        'Cross-device continuity',
-        'Faster recovery if you switch phones',
+        {
+          text: 'Back up automatically',
+          detail: 'Your task system is saved without extra effort from you.',
+          highlight: true,
+        },
+        {
+          text: 'Restore with confidence',
+          detail: 'Move to a new phone without rebuilding your setup from scratch.',
+          highlight: true,
+        },
+        {
+          text: 'Keep progress attached to your account',
+          detail: 'Your data stays with you, not with one device.',
+          highlight: true,
+        },
+        {
+          text: 'Stay private',
+          detail: 'Your account data stays encrypted and scoped to you.',
+        },
       ],
     };
   }
+
   return {
-    title: 'Past history is locked.',
-    body: 'Free shows 14 days. Pro unlocks your full timeline.',
+    title: 'See proof that your system is working.',
+    body: 'Unlock your full history to spot patterns, keep streaks alive, and stay motivated longer.',
+    preview: {
+      eyebrow: 'What history gives you',
+      title: 'Wins you can look back on',
+      body: 'Seeing completed days, streaks, and patterns makes it easier to trust the process and keep going.',
+      chips: ['Full timeline', 'Streaks', 'Pattern spotting'],
+    },
     bullets: [
-      'See long-term streaks and trend changes',
-      'Review older highlights and challenges',
-      'Use full history for better planning',
+      {
+        text: 'See the full timeline',
+        detail: 'Look back across weeks and months instead of only what happened recently.',
+        highlight: true,
+      },
+      {
+        text: 'Protect momentum',
+        detail: 'Streak history helps you keep going when the week gets hard.',
+        highlight: true,
+      },
+      {
+        text: 'Spot patterns faster',
+        detail: 'Use past behavior to plan better and recover faster after rough days.',
+        highlight: true,
+      },
+      {
+        text: 'Trust your progress',
+        detail: 'History turns vague effort into visible evidence.',
+      },
     ],
   };
 }
 
-const DEFAULT_PAYWALL_BULLETS = [
-  'AI Coach for next steps and follow-ups',
-  'Advanced reminder sequences and overdue escalation',
-  'Full history beyond the 14-day free window',
-  'Priority support for high-impact tasks',
+const DEFAULT_PAYWALL_BULLETS: PaywallBullet[] = [
+  {
+    text: 'Know the next step',
+    detail: 'Need help turns a messy list into one clear action you can do now.',
+    highlight: true,
+  },
+  {
+    text: 'Keep momentum',
+    detail: 'Reminder sequences and check-ins pull you back before tasks drift.',
+    highlight: true,
+  },
+  {
+    text: 'See your progress',
+    detail: 'History and weekly summaries show wins, streaks, and patterns.',
+    highlight: true,
+  },
+  {
+    text: 'Capture tasks fast',
+    detail: 'Voice commands let you add and organize without typing.',
+  },
 ];
 
 export function getLockedFeatureCopy(featureKey: ProFeatureKey): LockedFeatureCopy {
@@ -276,7 +420,7 @@ export function getLockedFeatureCopy(featureKey: ProFeatureKey): LockedFeatureCo
   return {
     title: featureCopy.title,
     body: featureCopy.body,
-    cta: 'Upgrade to Pro',
+    cta: 'Try Pro Free',
   };
 }
 
@@ -284,13 +428,20 @@ export function getPaywallCopy(source: PaywallSource, featureKey?: ProFeatureKey
   void screen;
 
   const base: PaywallCopy = {
-    eyebrow: source === 'limit' ? 'Upgrade to Pace Pro' : 'Pace Pro',
-    title: 'Unlock Pace Pro',
-    body: 'AI guidance, advanced reminders, full history, and stronger accountability.',
-    primaryCta: 'Start 7-day Pro trial',
-    secondaryCta: 'Not now',
+    eyebrow: 'PACE PRO',
+    title: 'Finish more of what you planned.',
+    body: 'Pace Pro helps you decide faster, follow through longer, and see proof that your system is working.',
+    primaryCta: 'Start 7-Day Free Trial',
+    secondaryCta: 'Keep using free',
+    preview: {
+      eyebrow: 'What changes with Pro',
+      title: 'Less hesitation. More finished tasks.',
+      body: 'When your day gets messy, Pace gives you the next move, keeps nudging, and shows progress you can actually feel.',
+      chips: ['AI next step', 'Smart reminder bursts', 'Weekly progress review'],
+    },
     bullets: DEFAULT_PAYWALL_BULLETS,
-    reassurance: '7-day trial. Cancel anytime.',
+    offerTitle: '7-day free trial',
+    reassurance: 'Then $4.99/month. Cancel anytime.',
     footerActionLabel: 'Restore purchases',
   };
 
@@ -301,6 +452,7 @@ export function getPaywallCopy(source: PaywallSource, featureKey?: ProFeatureKey
       title: copy.title,
       body: copy.body,
       bullets: copy.bullets,
+      preview: copy.preview,
     };
   }
 

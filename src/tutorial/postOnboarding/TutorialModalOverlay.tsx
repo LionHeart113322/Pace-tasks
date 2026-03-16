@@ -1,5 +1,5 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { AccessibilityInfo, Animated, Pressable, StyleSheet, Text, View } from 'react-native';
+import { AccessibilityInfo, Animated, Keyboard, Platform, Pressable, StyleSheet, Text, View } from 'react-native';
 import { ChevronDownIcon } from 'react-native-heroicons/outline';
 import Svg, { Path } from 'react-native-svg';
 
@@ -22,12 +22,51 @@ type OverlaySize = {
 };
 
 const MODAL_COACH_CARD_HEIGHT = 188;
+const CARD_SPOTLIGHT_GAP = 12;
+const MIN_EDGE_INSET = 16;
 
 function getPrimaryLabel(stepId: string): string {
   if (stepId === 'finish') {
     return 'Finish';
   }
   return 'Got it';
+}
+
+function computeModalCardTop(
+  overlayHeight: number,
+  spotlightHole: { y: number; height: number } | null,
+  cardHeight: number,
+  keyboardHeight: number,
+): number {
+  const minTop = MIN_EDGE_INSET;
+  const usableHeight = keyboardHeight > 0 ? overlayHeight - keyboardHeight : overlayHeight;
+  const maxTop = Math.max(minTop, usableHeight - cardHeight - MIN_EDGE_INSET);
+
+  if (!spotlightHole) {
+    return clampNumber(Math.round((usableHeight - cardHeight) / 2), minTop, maxTop);
+  }
+
+  const spotlightTop = spotlightHole.y;
+  const spotlightBottom = spotlightHole.y + spotlightHole.height;
+
+  const spaceAbove = spotlightTop - CARD_SPOTLIGHT_GAP;
+  const spaceBelow = usableHeight - spotlightBottom - CARD_SPOTLIGHT_GAP;
+
+  if (spaceAbove >= cardHeight && spaceAbove >= spaceBelow) {
+    const aboveCenter = (spaceAbove - cardHeight) / 2;
+    return clampNumber(Math.round(aboveCenter), minTop, maxTop);
+  }
+
+  if (spaceBelow >= cardHeight) {
+    const belowCenter = spotlightBottom + CARD_SPOTLIGHT_GAP + (spaceBelow - cardHeight) / 2;
+    return clampNumber(Math.round(belowCenter), minTop, maxTop);
+  }
+
+  // Neither side has enough room — pick the larger side
+  if (spaceAbove >= spaceBelow) {
+    return clampNumber(Math.round(spotlightTop - CARD_SPOTLIGHT_GAP - cardHeight), minTop, maxTop);
+  }
+  return clampNumber(Math.round(spotlightBottom + CARD_SPOTLIGHT_GAP), minTop, maxTop);
 }
 
 export function TutorialModalOverlay({ visible, containerRect, supportedAnchorIds }: TutorialModalOverlayProps) {
@@ -37,6 +76,7 @@ export function TutorialModalOverlay({ visible, containerRect, supportedAnchorId
   const arrowPulse = useRef(new Animated.Value(0)).current;
   const [overlaySize, setOverlaySize] = useState<OverlaySize>({ width: 0, height: 0 });
   const [overlayWindowRect, setOverlayWindowRect] = useState<AnchorRect | null>(null);
+  const [keyboardHeight, setKeyboardHeight] = useState(0);
   const {
     visibleStep,
     activeAnchorId,
@@ -47,6 +87,24 @@ export function TutorialModalOverlay({ visible, containerRect, supportedAnchorId
     advanceCurrentStepViaGotIt,
     finalizeTutorial,
   } = usePostOnboardingTutorial();
+
+  // Track keyboard height so we can avoid placing the card behind it
+  useEffect(() => {
+    const showEvent = Platform.OS === 'ios' ? 'keyboardWillShow' : 'keyboardDidShow';
+    const hideEvent = Platform.OS === 'ios' ? 'keyboardWillHide' : 'keyboardDidHide';
+
+    const showSub = Keyboard.addListener(showEvent, (event) => {
+      setKeyboardHeight(event.endCoordinates.height);
+    });
+    const hideSub = Keyboard.addListener(hideEvent, () => {
+      setKeyboardHeight(0);
+    });
+
+    return () => {
+      showSub.remove();
+      hideSub.remove();
+    };
+  }, []);
 
   const measureOverlayRect = useCallback(() => {
     const overlayNode = overlayRef.current;
@@ -142,21 +200,18 @@ export function TutorialModalOverlay({ visible, containerRect, supportedAnchorId
     return null;
   }
 
-  const safeInset = spacing.sm;
   const cardWidth =
     overlayWidth > 0 ? Math.min(340, Math.max(180, overlayWidth - spacing.md * 2)) : 320;
   const cardLeft =
     overlayWidth > 0
       ? clampNumber(
           (overlayWidth - cardWidth) / 2,
-          safeInset,
-          Math.max(safeInset, overlayWidth - cardWidth - safeInset)
+          MIN_EDGE_INSET,
+          Math.max(MIN_EDGE_INSET, overlayWidth - cardWidth - MIN_EDGE_INSET)
         )
-      : safeInset;
+      : MIN_EDGE_INSET;
   const cardHeight = MODAL_COACH_CARD_HEIGHT;
-  const cardMinTop = safeInset;
-  const cardMaxTop = overlayHeight > 0 ? Math.max(cardMinTop, overlayHeight - cardHeight - safeInset) : cardMinTop;
-  const cardTop = clampNumber(spacing.lg, cardMinTop, cardMaxTop);
+  const cardTop = computeModalCardTop(overlayHeight, spotlightHole, cardHeight, keyboardHeight);
 
   const arrowLeft = spotlightHole
     ? clampNumber(spotlightHole.x + spotlightHole.width / 2 - 17, 8, Math.max(8, overlayWidth - 42))

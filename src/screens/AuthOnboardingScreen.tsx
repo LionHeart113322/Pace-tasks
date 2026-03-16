@@ -15,6 +15,9 @@ function parseAuthError(error: unknown): string {
     if (lowered.includes('invalid login credentials')) {
       return 'Incorrect email or password.';
     }
+    if (lowered.includes('email not confirmed')) {
+      return 'Confirm your email first. After you tap the link, the app will sign you in automatically.';
+    }
     if (lowered.includes('already registered') || lowered.includes('already exists')) {
       return 'An account already exists with this email.';
     }
@@ -33,10 +36,14 @@ export function AuthOnboardingScreen() {
   const [password, setPassword] = useState('');
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
+  const [pendingConfirmationEmail, setPendingConfirmationEmail] = useState<string | null>(null);
 
-  const title = mode === 'sign-in' ? 'Welcome back' : 'Create your account';
+  const title =
+    pendingConfirmationEmail ? 'Confirm your email' : mode === 'sign-in' ? 'Welcome back' : 'Create your account';
   const subtitle =
-    mode === 'sign-in'
+    pendingConfirmationEmail
+      ? `We sent a confirmation link to ${pendingConfirmationEmail}. Open it on this device and you will be signed in automatically.`
+      : mode === 'sign-in'
       ? 'Sign in once and stay connected on this device.'
       : 'Create your account once and we will keep you signed in.';
 
@@ -53,7 +60,11 @@ export function AuthOnboardingScreen() {
       if (mode === 'sign-in') {
         await signInWithEmailPassword({ email: trimmedEmail, password });
       } else {
-        await signUpWithEmailPassword({ email: trimmedEmail, password });
+        const result = await signUpWithEmailPassword({ email: trimmedEmail, password });
+        if (result.requiresEmailConfirmation) {
+          setPendingConfirmationEmail(trimmedEmail);
+          setPassword('');
+        }
       }
     } catch (error) {
       setErrorMessage(parseAuthError(error));
@@ -81,68 +92,119 @@ export function AuthOnboardingScreen() {
         <Text style={[styles.subtitle, { fontFamily }]}>{subtitle}</Text>
 
         <View style={styles.formCard}>
-          <TextInput
-            value={email}
-            onChangeText={(value) => {
-              setEmail(value);
-              if (errorMessage) {
-                setErrorMessage(null);
-              }
-            }}
-            editable={!busy}
-            keyboardType="email-address"
-            autoCapitalize="none"
-            autoCorrect={false}
-            placeholder="Email"
-            maxLength={AUTH_EMAIL_MAX_LENGTH}
-            placeholderTextColor={colors.textSecondary}
-            style={[styles.input, { fontFamily }]}
-          />
-          <TextInput
-            value={password}
-            onChangeText={(value) => {
-              setPassword(value);
-              if (errorMessage) {
-                setErrorMessage(null);
-              }
-            }}
-            editable={!busy}
-            secureTextEntry
-            autoCapitalize="none"
-            autoCorrect={false}
-            placeholder="Password"
-            maxLength={AUTH_PASSWORD_MAX_LENGTH}
-            placeholderTextColor={colors.textSecondary}
-            style={[styles.input, { fontFamily }]}
-          />
+          {pendingConfirmationEmail ? (
+            <>
+              <View style={styles.confirmationCard}>
+                <Text style={[styles.confirmationTitle, { fontFamily: fontWeightFamily(fontFamily, 'semiBold') }]}>
+                  Check your inbox
+                </Text>
+                <Text style={[styles.confirmationBody, { fontFamily }]}>
+                  Tap the confirmation link we sent to {pendingConfirmationEmail}.
+                </Text>
+                <Text style={[styles.confirmationHint, { fontFamily }]}>
+                  After you confirm, the app will open already signed in.
+                </Text>
+              </View>
 
-          <Pressable onPress={() => void submit()} disabled={busy} style={styles.primaryButton}>
-            <Text style={[styles.primaryButtonText, { fontFamily: fontWeightFamily(fontFamily, 'semiBold') }]}>
-              {busy ? 'Please wait...' : mode === 'sign-in' ? 'Sign in' : 'Create account'}
-            </Text>
-          </Pressable>
+              <Pressable
+                onPress={() => {
+                  setPendingConfirmationEmail(null);
+                  setErrorMessage(null);
+                }}
+                disabled={busy}
+                style={styles.secondaryButton}
+              >
+                <Text style={[styles.secondaryButtonText, { fontFamily: fontWeightFamily(fontFamily, 'semiBold') }]}>
+                  Use a different email
+                </Text>
+              </Pressable>
 
-          <Pressable onPress={() => void submitGoogle()} disabled={busy} style={styles.secondaryButton}>
-            <Text style={[styles.secondaryButtonText, { fontFamily: fontWeightFamily(fontFamily, 'semiBold') }]}>
-              Continue with Google
-            </Text>
-          </Pressable>
+              <Pressable
+                onPress={() => {
+                  setPendingConfirmationEmail(null);
+                  setMode('sign-in');
+                  setErrorMessage(null);
+                }}
+                disabled={busy}
+                style={styles.switchModeButton}
+              >
+                <Text style={[styles.switchModeText, { fontFamily }]}>Back to sign in</Text>
+              </Pressable>
 
-          {errorMessage ? <Text style={[styles.errorText, { fontFamily }]}>{errorMessage}</Text> : null}
+              {errorMessage ? <Text style={[styles.errorText, { fontFamily }]}>{errorMessage}</Text> : null}
+            </>
+          ) : (
+            <>
+              <TextInput
+                value={email}
+                onChangeText={(value) => {
+                  setEmail(value);
+                  if (errorMessage) {
+                    setErrorMessage(null);
+                  }
+                  if (pendingConfirmationEmail) {
+                    setPendingConfirmationEmail(null);
+                  }
+                }}
+                editable={!busy}
+                keyboardType="email-address"
+                autoCapitalize="none"
+                autoCorrect={false}
+                placeholder="Email"
+                maxLength={AUTH_EMAIL_MAX_LENGTH}
+                placeholderTextColor={colors.textSecondary}
+                style={[styles.input, { fontFamily }]}
+              />
+              <TextInput
+                value={password}
+                onChangeText={(value) => {
+                  setPassword(value);
+                  if (errorMessage) {
+                    setErrorMessage(null);
+                  }
+                }}
+                editable={!busy}
+                secureTextEntry
+                autoCapitalize="none"
+                autoCorrect={false}
+                placeholder="Password"
+                maxLength={AUTH_PASSWORD_MAX_LENGTH}
+                placeholderTextColor={colors.textSecondary}
+                style={[styles.input, { fontFamily }]}
+              />
+
+              <Pressable onPress={() => void submit()} disabled={busy} style={styles.primaryButton}>
+                <Text style={[styles.primaryButtonText, { fontFamily: fontWeightFamily(fontFamily, 'semiBold') }]}>
+                  {busy ? 'Please wait...' : mode === 'sign-in' ? 'Sign in' : 'Create account'}
+                </Text>
+              </Pressable>
+
+              <Pressable onPress={() => void submitGoogle()} disabled={busy} style={styles.secondaryButton}>
+                <Text style={[styles.secondaryButtonText, { fontFamily: fontWeightFamily(fontFamily, 'semiBold') }]}>
+                  Continue with Google
+                </Text>
+              </Pressable>
+
+              {errorMessage ? <Text style={[styles.errorText, { fontFamily }]}>{errorMessage}</Text> : null}
+            </>
+          )}
         </View>
 
-        <Pressable
-          onPress={() => {
-            setMode((previous) => (previous === 'sign-in' ? 'create-account' : 'sign-in'));
-            setErrorMessage(null);
-          }}
-          disabled={busy}
-          style={styles.switchModeButton}
-        >
-          <Text style={[styles.switchModeText, { fontFamily }]}>
-            {mode === 'sign-in' ? 'Need an account? Create one' : 'Already have an account? Sign in'}
-          </Text>
-        </Pressable>
+        {pendingConfirmationEmail ? null : (
+          <Pressable
+            onPress={() => {
+              setMode((previous) => (previous === 'sign-in' ? 'create-account' : 'sign-in'));
+              setErrorMessage(null);
+              setPendingConfirmationEmail(null);
+            }}
+            disabled={busy}
+            style={styles.switchModeButton}
+          >
+            <Text style={[styles.switchModeText, { fontFamily }]}>
+              {mode === 'sign-in' ? 'Need an account? Create one' : 'Already have an account? Sign in'}
+            </Text>
+          </Pressable>
+        )}
       </View>
     </SafeAreaView>
   );
@@ -213,6 +275,31 @@ function createStyles(colors: ThemeColors) {
     secondaryButtonText: {
       color: colors.textPrimary,
       fontSize: 15,
+    },
+    confirmationCard: {
+      borderWidth: 1,
+      borderColor: colors.border,
+      borderRadius: radii.input,
+      backgroundColor: colors.surfaceSoft,
+      padding: spacing.sm,
+      gap: spacing.xs,
+    },
+    confirmationTitle: {
+      color: colors.textPrimary,
+      fontSize: 16,
+      textAlign: 'center',
+    },
+    confirmationBody: {
+      color: colors.textPrimary,
+      fontSize: 14,
+      textAlign: 'center',
+      lineHeight: 20,
+    },
+    confirmationHint: {
+      color: colors.textSecondary,
+      fontSize: 13,
+      textAlign: 'center',
+      lineHeight: 18,
     },
     switchModeButton: {
       alignItems: 'center',

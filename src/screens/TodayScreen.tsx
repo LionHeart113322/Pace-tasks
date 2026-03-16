@@ -217,6 +217,7 @@ export function TodayScreen({ onOpenAiTab, scrollToTopSignal = 0 }: TodayScreenP
   const dropdownScrollRef = useRef<ScrollView>(null);
   const previousTutorialStepIdRef = useRef<string | null>(null);
   const fontFamily = state.settings.typographyFontFamily;
+  console.log('[DEBUG TodayScreen] planTier=' + state.monetization.planTier);
   const isSmartReminderLocked = state.monetization.planTier === 'free';
   const isAiLocked = state.monetization.planTier === 'free';
   const aiLockedCopy = getLockedFeatureCopy('ai_coach');
@@ -1216,7 +1217,6 @@ export function TodayScreen({ onOpenAiTab, scrollToTopSignal = 0 }: TodayScreenP
                         <TutorialAnchor id="today-add-one-time">
                           <Pressable
                             onPress={() => {
-                              tutorial.recordStepAction('one_time_add_task');
                               setModalState({ mode: 'create-one-time' });
                             }}
                             style={styles.addButton}
